@@ -229,6 +229,7 @@ final class MenuBarController {
     var onShowControls: (() -> Void)?
     var onWarningHistory: (() -> Void)?
     var onStopRecording: ((String, Int?) -> Void)?
+    var onDiscardRecording: ((String, Int?) -> Void)?
     var onPauseRecording: ((String, Int, Bool) -> Void)?
     func update(recording: Bool, elapsed: String?) {}
     func updateOptions(_ options: MenuBarOptions) {}
@@ -295,6 +296,7 @@ final class DriveAccountSetup {
 @MainActor
 final class RecordingStatusController {
     var onStop: ((String, Int?) -> Void)?
+    var onDiscard: ((String, Int?) -> Void)?
     var onPause: ((String, Int, Bool) -> Void)?
     var onContinue: ((String, Int) -> Void)?
     var onKeepLocal: ((String) -> Void)?

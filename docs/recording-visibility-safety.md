@@ -5,6 +5,11 @@ saving or needs attention. They display elapsed recorded time, microphone/system
 status, optional video status and **Stop & save**. The compact pill keeps recording
 visible without opening the menu.
 
+To discard a recording, choose **Discard recording…** from the feather menu or
+expanded recording controls and confirm. Quill moves the recording to macOS
+Trash and skips transcription, notes and upload. You can also discard a
+recording from **Saved locally for review** before choosing to process it.
+
 macOS can hide menu-bar items when space runs out. Quill's floating control gives
 access independently of the feather; **Show Quill in Dock** is an optional Settings
 preference. There is no reserved menu-bar slot. See [Apple's status-item documentation](https://developer.apple.com/documentation/appkit/nsstatusitem/isvisible).

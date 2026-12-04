@@ -11,7 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from quill_workflow.drive_upload import (DriveUploader, UploadNeedsReview, NATIVE_TEMPLATE_FORMAT,
-                                         DOCUMENT_MIME, FOLDER_MIME, native_template_sha256, inventory)
+                                         DOCUMENT_MIME, FOLDER_MIME, _hash, native_template_sha256, inventory)
 from quill_workflow.pipeline import atomic_json
 from test_drive_upload import FakeDrive, SimulatedTransportFailure
 
@@ -127,6 +127,26 @@ class NativeTemplateDriveTests(unittest.TestCase):
         self.assertEqual(self.journal()['operations']['file:native-template']['fill']['state'], 'verified')
         self.assertEqual([tool for tool, _ in self.drive.writes].count('import_document'), 0)
         self.assertEqual([tool for tool, _ in self.drive.writes].count('upload_file'), 0)
+
+    def test_connector_timestamps_on_template_and_copy_preserve_existing_approval(self):
+        template = self.drive.documents[self.drive.TEMPLATE]
+        template.update(created_time='2026-01-02T00:00:00Z', modified_time='2026-02-03T00:00:00Z')
+        self.drive.after_copy = lambda doc: doc.update(created_time='2026-09-14T09:30:00Z',
+                                                       modified_time='2026-09-14T09:30:00Z')
+        receipt = self.publish()
+        self.assertEqual(receipt['verification'], 'metadata_and_template_content')
+        self.assertEqual([tool for tool, _ in self.drive.native_writes], ['copy_file', 'batch_update_document'])
+        template['tabs'][0]['body']['modified_time'] = 'protected nested value'
+        self.assertNotEqual(native_template_sha256(template), self.options['template_sha256'])
+
+    def test_legacy_timestamp_pin_approves_original_and_checks_copy_against_its_content(self):
+        template = self.drive.documents[self.drive.TEMPLATE]
+        template.update(created_time='2026-01-02T00:00:00Z', modified_time='2026-02-03T00:00:00Z')
+        legacy_pin = _hash({key: template[key] for key in ('tabs', 'created_time', 'modified_time')})
+        self.drive.after_copy = lambda doc: doc.update(modified_time='2026-09-14T09:30:00Z')
+        self.assertEqual(self.publish(template_sha256=legacy_pin)['verification'], 'metadata_and_template_content')
+        fill = self.journal()['operations']['file:native-template']['fill']
+        self.assertEqual(fill['template_document'], template)
 
     def test_sales_template_stays_private_and_copy_must_match_approved_viewers_before_filling(self):
         leaf = self.drive.add("sales_folder_123", "Sales", self.drive.COMPANY, FOLDER_MIME)

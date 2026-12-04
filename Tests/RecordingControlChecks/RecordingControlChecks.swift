@@ -19,6 +19,7 @@ struct RecordingControlChecks {
         let control = RecordingStatusController(defaults: defaults, displayUpdates: false)
         guard let panel = app.windows.first(where: { $0.title == "Quill recording controls" }),
               let content = panel.contentView else { fatalError("Recording panel missing") }
+        checkDiscardControls(control, content: content)
         let stop = button("quill-status-stop", in: content)
         let compactStop = button("quill-status-compact-stop", in: content)
         let moreTime = button("quill-status-continue", in: content)
@@ -215,6 +216,63 @@ struct RecordingControlChecks {
         legacySettingsChecks()
         driveSettingsChecks()
         print("Recording controls: session-bound stop/pause/resume, stable timer rendering, warning history, countdown, capture failures, saving, review and compact visibility passed.")
+    }
+
+    @MainActor
+    static func checkDiscardControls(_ control: RecordingStatusController, content: NSView) {
+        let active = RecordingStatusSnapshot(phase: .recording, sessionID: "active", actionRevision: 2, stopEnabled: true)
+        let held = RecordingStatusSnapshot(phase: .review, sessionID: UUID().uuidString)
+        let discard = button("quill-status-discard", in: content)
+        var discarded: [String] = []
+        control.onDiscard = { id, _ in discarded.append(id) }
+        control.update(active)
+        expect(!discard.isHiddenOrHasHiddenAncestor && discard.isEnabled, "Expanded capture controls must offer Discard")
+        control.confirmDiscard = { _ in false }
+        discard.performClick(nil)
+        expect(discarded.isEmpty, "Cancel must leave the recording alone")
+        let oldAction = discard.onClick
+        control.confirmDiscard = { _ in
+            control.update(held)
+            return true
+        }
+        discard.performClick(nil)
+        expect(discarded.isEmpty, "A recording that ended during confirmation must not be discarded")
+        control.confirmDiscard = { _ in true }
+        oldAction?()
+        expect(discarded.isEmpty, "A delayed capture control must not discard the held review")
+        expect(!discard.isHiddenOrHasHiddenAncestor && discard.isEnabled, "Held review must offer Discard")
+        discard.performClick(nil)
+        expect(discarded == [held.sessionID!], "Discard must carry the displayed review identity")
+        control.update(.init(phase: .review, sessionID: "/unreadable-review"))
+        expect(discard.isHidden && !discard.isEnabled, "Discard requires a readable review marker")
+        control.update(.init(phase: .stopping, sessionID: "finishing", isDiscarding: true))
+        expect(labels(content).contains("Discarding recording…") && !discard.isEnabled,
+               "Finishing a discard must show its disposition and prevent another request")
+        control.update(.init())
+        for layout in [MenuBarController.Layout.statusItem, .application] {
+            let top = NSMenu()
+            let menus = MenuBarController(menu: top, layout: layout)
+            let menu = layout == .application ? top.item(withTitle: "Recording")!.submenu! : top
+            let item = menu.item(withTitle: "Discard recording…")!
+            let tracking = menu.delegate!
+            var prompts = 0
+            menus.confirmDiscard = { _ in prompts += 1; return true }
+            menus.onDiscardRecording = { id, _ in discarded.append(id) }
+            menus.updateStatus(active)
+            tracking.menuWillOpen?(menu)
+            expect(!item.isHidden && item.isEnabled && item.keyEquivalent.isEmpty, "Menu Discard requires a deliberate click")
+            menus.updateStatus(.init(phase: .paused, sessionID: "replacement", actionRevision: 3, stopEnabled: true))
+            NSApp.sendAction(item.action!, to: item.target, from: item)
+            expect(prompts == 0 && !item.isEnabled, "A menu left open must not target the replacement recording")
+            tracking.menuDidClose?(menu)
+            tracking.menuWillOpen?(menu)
+            expect(item.isEnabled, "Reopened menu must bind to the displayed paused recording")
+            NSApp.sendAction(item.action!, to: item.target, from: item)
+            expect(prompts == 1 && discarded.last == "replacement", "Menu Discard must target the paused recording")
+            tracking.menuDidClose?(menu)
+            menus.updateStatus(.init())
+            expect(item.isHidden && !item.isEnabled, "Idle menus cannot discard a recording")
+        }
     }
 
     @MainActor

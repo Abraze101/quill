@@ -13,7 +13,7 @@ import re
 import sqlite3
 import stat
 
-from .drive_upload import DOCUMENT_MIME, NATIVE_TEMPLATE_FORMAT, _hash, native_template_sha256
+from .drive_upload import DOCUMENT_MIME, NATIVE_TEMPLATE_FORMAT, _hash, matches_native_template_hash
 from .meeting_dates import recording_timezone
 from .native_template import build_bound_payload, note_sections
 from .capture_quality import with_summary_notice
@@ -237,7 +237,7 @@ def _snapshot(state, config_path, job):
              "The native document's verified destination is unavailable")
     fill = operation.get("fill", {})
     _require(fill.get("state") == "verified" and isinstance(fill.get("template_document"), dict)
-             and native_template_sha256(fill["template_document"]) == settings["template_sha256"],
+             and matches_native_template_hash(fill["template_document"], settings["template_sha256"]),
              "The source document's template verification is unavailable")
     owner = journal.get("owner")
     _require(isinstance(owner, str) and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", owner)

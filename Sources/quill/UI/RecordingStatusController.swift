@@ -20,13 +20,15 @@ struct RecordingStatusSnapshot: Equatable {
     let captureNeedsAttention: Bool
     let keepLocalEnabled: Bool
     let pauseEnabled: Bool
+    let isDiscarding: Bool
 
     init(phase: Phase = .idle, sessionID: String? = nil, elapsed: String = "00:00:00",
          microphoneStatus: String = "Off", systemAudioStatus: String = "Off",
          videoStatus: String = "Off", detail: String? = nil,
          warningRevision: Int? = nil, actionRevision: Int? = nil, countdownSeconds: Int? = nil,
          pendingReviews: Int = 0, stopEnabled: Bool = false, processEnabled: Bool = true,
-         captureNeedsAttention: Bool = false, keepLocalEnabled: Bool = true, pauseEnabled: Bool = false) {
+         captureNeedsAttention: Bool = false, keepLocalEnabled: Bool = true, pauseEnabled: Bool = false,
+         isDiscarding: Bool = false) {
         self.phase = phase
         self.sessionID = sessionID
         self.elapsed = elapsed
@@ -43,6 +45,7 @@ struct RecordingStatusSnapshot: Equatable {
         self.captureNeedsAttention = captureNeedsAttention
         self.keepLocalEnabled = keepLocalEnabled
         self.pauseEnabled = pauseEnabled
+        self.isDiscarding = isDiscarding
     }
 
     var needsPersistentControl: Bool {
@@ -54,9 +57,26 @@ struct RecordingStatusSnapshot: Equatable {
 
     var needsAttention: Bool { phase == .attention || countdownSeconds != nil || captureNeedsAttention }
 
+    var stoppingLabel: String { isDiscarding ? "Discarding" : "Saving" }
+
     var canChangePause: Bool {
         pauseEnabled && (phase == .recording || phase == .paused)
             && sessionID != nil && actionRevision != nil
+    }
+
+    var discardTarget: RecordingDiscardTarget? {
+        guard let sessionID else { return nil }
+        switch phase {
+        case .starting, .recording, .pausing, .paused, .resuming:
+            guard stopEnabled, let actionRevision else { return nil }
+            return .init(sessionID: sessionID, revision: actionRevision)
+        case .review:
+            // A review without a readable safety marker uses its path as a fallback ID.
+            guard keepLocalEnabled, UUID(uuidString: sessionID) != nil else { return nil }
+            return .init(sessionID: sessionID, revision: nil)
+        case .idle, .stopping, .attention:
+            return nil
+        }
     }
 
     /// The clock changes each second; its text does not change the controls,
@@ -75,11 +95,16 @@ struct RecordingStatusSnapshot: Equatable {
         case .pausing: "Pausing recording…"
         case .paused: captureNeedsAttention ? "Paused · Needs attention" : "Paused"
         case .resuming: "Resuming recording…"
-        case .stopping: "Saving recording…"
+        case .stopping: "\(stoppingLabel) recording…"
         case .attention: stopEnabled ? "Recording · Needs attention" : "Needs attention"
         case .review: "Saved locally for review"
         }
     }
+}
+
+struct RecordingDiscardTarget: Equatable {
+    let sessionID: String
+    let revision: Int?
 }
 
 /// A control surface, not a second recording owner. Its actions always carry
@@ -88,6 +113,8 @@ struct RecordingStatusSnapshot: Equatable {
 @MainActor
 final class RecordingStatusController: NSObject, NSWindowDelegate {
     var onStop: ((String, Int?) -> Void)?
+    var onDiscard: ((String, Int?) -> Void)?
+    var confirmDiscard: (RecordingDiscardTarget) -> Bool = { $0.confirm() }
     /// The final argument is the displayed pause state, never a blind toggle.
     var onPause: ((String, Int, Bool) -> Void)?
     var onContinue: ((String, Int) -> Void)?
@@ -111,6 +138,7 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let warning = NSTextField(wrappingLabelWithString: "")
     private let stopButton = RecordingActionButton(title: "Stop & save")
+    private let discardButton = RecordingActionButton(title: "Discard recording…")
     private let compactStopButton = RecordingActionButton(title: "Stop")
     private let pauseButton = RecordingActionButton(title: "Pause")
     private let compactPauseButton = RecordingActionButton(title: "Pause")
@@ -313,6 +341,8 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         add(processButton, to: reviewActions)
         add(openFolderButton, to: reviewActions)
         add(reviewActions, to: expanded)
+        discardButton.setAccessibilityIdentifier("quill-status-discard")
+        add(discardButton, to: expanded)
         let settingsButton = RecordingActionButton(title: "Recording safeguards…")
         settingsButton.controlSize = .small
         settingsButton.onClick = { [weak self] in self?.onSettings?() }
@@ -343,7 +373,7 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         let canCollapse = snapshot.phase != .idle && snapshot.phase != .review
         let isCompact = compact && canCollapse
         heading.stringValue = isCompact
-            ? snapshot.phase == .stopping ? "Saving" : paused ? "Paused" : active ? (snapshot.needsAttention ? "REC !" : "REC") : snapshot.heading
+            ? snapshot.phase == .stopping ? snapshot.stoppingLabel : paused ? "Paused" : active ? (snapshot.needsAttention ? "REC !" : "REC") : snapshot.heading
             : snapshot.heading
         heading.toolTip = snapshot.heading
         marker.image = NSImage(systemSymbolName: snapshot.needsAttention ? "exclamationmark.triangle.fill"
@@ -354,7 +384,7 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         expanded.isHidden = isCompact
         compactElapsed.isHidden = !isCompact
         compactStopButton.isHidden = !isCompact
-        compactStopButton.title = snapshot.phase == .stopping ? "Saving…" : "Stop"
+        compactStopButton.title = snapshot.phase == .stopping ? snapshot.stoppingLabel + "…" : "Stop"
         let showsPause = snapshot.phase == .recording || paused || changingPause
         pauseButton.isHidden = !showsPause
         compactPauseButton.isHidden = !isCompact || !showsPause
@@ -388,7 +418,7 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
             if isCompact { heading.stringValue = "STOP IN \(remaining / 60):\(String(format: "%02d", remaining % 60))" }
         } else { warning.stringValue = "" }
         warning.isHidden = snapshot.countdownSeconds == nil
-        stopButton.title = snapshot.phase == .stopping ? "Saving recording…" : "Stop & save"
+        stopButton.title = snapshot.phase == .stopping ? snapshot.heading : "Stop & save"
         stopButton.isHidden = snapshot.phase == .idle || snapshot.phase == .review
         captureActions.isHidden = stopButton.isHidden
         stopButton.isEnabled = snapshot.stopEnabled && snapshot.sessionID != nil
@@ -396,6 +426,14 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         continueButton.isHidden = snapshot.countdownSeconds == nil || snapshot.warningRevision == nil
         continueButton.isEnabled = snapshot.stopEnabled && snapshot.sessionID != nil
         reviewActions.isHidden = snapshot.phase != .review
+        let discardTarget = snapshot.discardTarget
+        discardButton.isHidden = discardTarget == nil
+        discardButton.isEnabled = discardTarget != nil
+        discardButton.onClick = { [weak self] in
+            guard let self else { return }
+            discardTarget?.request(current: self.snapshot.discardTarget, confirm: self.confirmDiscard,
+                                   discard: self.onDiscard)
+        }
         keepLocalButton.isEnabled = snapshot.sessionID != nil && snapshot.keepLocalEnabled
         processButton.isEnabled = snapshot.sessionID != nil && snapshot.processEnabled
         openFolderButton.isEnabled = snapshot.sessionID != nil && onOpenFolder != nil
@@ -434,7 +472,7 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         case .resuming: NSApp.dockTile.badgeLabel = "Resuming"
         case .attention: NSApp.dockTile.badgeLabel = snapshot.stopEnabled ? "REC !" : "!"
         case .starting: NSApp.dockTile.badgeLabel = "…"
-        case .stopping: NSApp.dockTile.badgeLabel = "Saving"
+        case .stopping: NSApp.dockTile.badgeLabel = snapshot.stoppingLabel
         case .idle, .review:
             NSApp.dockTile.badgeLabel = snapshot.pendingReviews > 0 ? String(snapshot.pendingReviews) : nil
         }
@@ -520,6 +558,30 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         row.alignment = .firstBaseline
         row.spacing = 7
         return row
+    }
+}
+
+@MainActor
+extension RecordingDiscardTarget {
+    func confirm() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Discard this recording?"
+        alert.informativeText = revision == nil
+            ? "Quill will move this recording to the Trash and skip processing."
+            : "Quill will stop recording, move the files to the Trash, and skip processing."
+        let cancel = alert.addButton(withTitle: "Cancel")
+        let discard = alert.addButton(withTitle: "Discard Recording")
+        discard.hasDestructiveAction = true
+        alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    func request(current: @autoclosure () -> Self?, confirm: (Self) -> Bool,
+                 discard: ((String, Int?) -> Void)?) {
+        // The recording or review can change while the confirmation dialog is open.
+        guard let discard, self == current(), confirm(self), self == current() else { return }
+        discard(sessionID, revision)
     }
 }
 

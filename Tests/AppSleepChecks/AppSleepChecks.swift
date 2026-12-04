@@ -15,7 +15,12 @@ extension AppController {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         Fixture.reset(root: root)
         let app = AppController(root: root,
-            warningHistory: RecordingWarningHistory(path: root.appendingPathComponent("warnings.json")))
+            warningHistory: RecordingWarningHistory(path: root.appendingPathComponent("warnings.json")),
+            moveToTrash: { folder in
+                let trash = root.appendingPathComponent(".test-trash", isDirectory: true)
+                try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: folder, to: trash.appendingPathComponent(folder.lastPathComponent))
+            })
         defer {
             app.ticker?.invalidate()
             app.sleepController?.stopObserving()
@@ -42,6 +47,108 @@ extension AppController {
         precondition(RecordingReviewGate.blocksProcessing(session: directory))
         precondition(Fixture.enqueued.isEmpty && Fixture.registered.isEmpty,
                      "Interrupted system audio escaped into transcription or completion")
+    }
+
+    static func discardActiveAndPausedRecordings() async throws {
+        for pause in [false, true] {
+            try await withFixture { app in
+                app.meetingAutomation.join("discarded-meeting")
+                try await waitFor { app.phase == .recording }
+                let folder = app.session!.dir
+                let id = app.safety!.sessionID.uuidString
+                if pause {
+                    app.pauseDisplayedRecording(id, revision: app.recordingActionRevision, expectedPaused: false)
+                    try await waitFor { app.phase == .paused }
+                }
+                app.discardDisplayedRecording(UUID().uuidString, revision: app.recordingActionRevision)
+                app.discardDisplayedRecording(id, revision: app.recordingActionRevision + 1)
+                precondition(!app.discardRequested)
+                Fixture.stopGate = Gate(open: false)
+                app.recordingControls.onDiscard?(id, app.recordingActionRevision)
+                precondition(app.phase == .stopping)
+                let held = try RecordingReviewGate.read(session: folder)
+                precondition(held?.reviewStatus == .keptLocal)
+                app.meetingAutomation.freshHeartbeat()
+                Fixture.stopGate.release()
+                try await waitFor { app.phase == .idle }
+                let trashed = app.root.appendingPathComponent(".test-trash/").appendingPathComponent(folder.lastPathComponent)
+                precondition(FileManager.default.fileExists(atPath: trashed.path))
+                precondition(!FileManager.default.fileExists(atPath: folder.path))
+                precondition(Fixture.registered.isEmpty && Fixture.enqueued.isEmpty && app.localReviews.isEmpty)
+                app.meetingAutomation.freshHeartbeat()
+                precondition(app.meetingAutomation.deliberatelySkipped.contains("discarded-meeting"))
+                try FileManager.default.moveItem(at: trashed, to: folder)
+                let recovery = RecordingCrashRecovery.recoverPending(root: app.root, moveToTrash: app.moveToTrash)
+                precondition(recovery.recovered == 0 && FileManager.default.fileExists(atPath: folder.path))
+                precondition(RecordingReviewGate.blocksProcessing(session: folder))
+            }
+        }
+    }
+
+    static func discardStartupAndLocalReview() async throws {
+        try await withFixture { app in
+            Fixture.startGate = Gate(open: false)
+            app.meetingAutomation.join("discard-at-start")
+            try await waitFor { Fixture.systemStarts == 1 }
+            let folder = app.session!.dir
+            app.discardDisplayedRecording(app.safety!.sessionID.uuidString, revision: app.recordingActionRevision)
+            Fixture.startGate.release()
+            try await waitFor { app.phase == .idle }
+            precondition(!FileManager.default.fileExists(atPath: folder.path) && app.localReviews.isEmpty)
+            precondition(Fixture.enqueued.isEmpty && Fixture.registered.isEmpty)
+        }
+        try await withFixture { app in
+            app.requestStart()
+            try await waitFor { app.phase == .recording }
+            let id = app.safety!.sessionID
+            let folder = app.session!.dir
+            app.requestStop(manually: true, safetyReason: "Synthetic capture interruption.")
+            try await waitFor { app.phase == .idle }
+            precondition(app.recordingControls.snapshot.sessionID == id.uuidString && app.recordingControls.snapshot.phase == .review)
+            app.discardDisplayedRecording(id.uuidString, revision: 1)
+            precondition(FileManager.default.fileExists(atPath: folder.path))
+            app.menuBar.onDiscardRecording?(id.uuidString, nil)
+            precondition(!FileManager.default.fileExists(atPath: folder.path) && app.localReviews.isEmpty)
+            precondition(Fixture.enqueued.isEmpty && Fixture.registered.isEmpty)
+        }
+    }
+
+    static func discardPreflightFailure() async throws {
+        try await withFixture { app in
+            app.requestStart()
+            try await waitFor { app.phase == .recording }
+            let id = app.safety!.sessionID
+            let marker = app.root.appendingPathComponent(".quill-discard-" + id.uuidString)
+            try Data("different-recording".utf8).write(to: marker)
+            app.discardDisplayedRecording(id.uuidString, revision: app.recordingActionRevision)
+            let gate = try RecordingReviewGate.read(session: app.session!.dir)
+            precondition(app.phase == .recording && !app.discardRequested && gate?.reviewStatus == .pending)
+            try FileManager.default.removeItem(at: marker)
+            app.discardDisplayedRecording(id.uuidString, revision: app.recordingActionRevision)
+            try await waitFor { app.phase == .idle }
+            precondition(app.localReviews.isEmpty && Fixture.enqueued.isEmpty && Fixture.registered.isEmpty)
+        }
+    }
+
+    static func discardSurvivesInterruptedStop() async throws {
+        try await withFixture { app in
+            app.requestStart()
+            try await waitFor { app.phase == .recording }
+            let id = app.safety!.sessionID
+            let folder = app.session!.dir
+            try RecordingCrashRecovery.requestDiscard(session: folder, sessionID: id)
+            let busy = RecordingCrashRecovery.recoverPending(root: app.root, moveToTrash: app.moveToTrash)
+            precondition(FileManager.default.fileExists(atPath: folder.path) && busy.recovered == 0)
+            app.session?.requestStop()
+            await app.session?.stopTracks()
+            app.captureLease = nil
+            let failed = RecordingCrashRecovery.recoverPending(root: app.root, moveToTrash: { _ in throw CancellationError() })
+            precondition(failed.discardFailures == 1 && RecordingReviewGate.blocksProcessing(session: folder))
+            let recovered = RecordingCrashRecovery.recoverPending(root: app.root, moveToTrash: app.moveToTrash)
+            precondition(recovered.discardFailures == 0 && recovered.recovered == 0)
+            precondition(!FileManager.default.fileExists(atPath: folder.path))
+            precondition(Fixture.enqueued.isEmpty && Fixture.registered.isEmpty)
+        }
     }
 
     static func activeAutomaticSleep() async throws {
@@ -738,6 +845,10 @@ private struct AppSleepChecks {
         try await AppController.crashCheckpointAndRestartReview()
         try await AppController.crashCheckpointFailureStopsCapture()
         try await AppController.crashBoundaryCheckpointFailureStopsCapture()
+        try await AppController.discardActiveAndPausedRecordings()
+        try await AppController.discardStartupAndLocalReview()
+        try await AppController.discardPreflightFailure()
+        try await AppController.discardSurvivesInterruptedStop()
         try await AppController.activeAutomaticSleep()
         try await AppController.permissionPendingSleep()
         try await AppController.manualCancelDuringPermissionWait()

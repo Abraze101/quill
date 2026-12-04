@@ -36,6 +36,7 @@ final class MenuBarController {
     private let processingItem: NSMenuItem
     private let toggleItem: NSMenuItem
     private let pauseItem: NSMenuItem
+    private let discardItem: NSMenuItem
     private let automaticItem: NSMenuItem
     private let screenVideoItem: NSMenuItem
     private let skipItem: NSMenuItem
@@ -53,6 +54,7 @@ final class MenuBarController {
     private var renderedIsRecording = false
     private var renderedPaused = false
     private var renderedPauseEnabled = false
+    private var renderedDiscardTarget: RecordingDiscardTarget?
 
     var onToggle: (() -> Void)?
     var onOpenFolder: (() -> Void)?
@@ -69,6 +71,8 @@ final class MenuBarController {
     var onShowControls: (() -> Void)?
     var onWarningHistory: (() -> Void)?
     var onStopRecording: ((String, Int?) -> Void)?
+    var onDiscardRecording: ((String, Int?) -> Void)?
+    var confirmDiscard: (RecordingDiscardTarget) -> Bool = { $0.confirm() }
     var onPauseRecording: ((String, Int, Bool) -> Void)?
 
     init(menu: NSMenu = NSMenu(), layout: Layout = .statusItem) {
@@ -130,6 +134,9 @@ final class MenuBarController {
         pauseItem.isEnabled = false
         menu.addItem(pauseItem)
 
+        discardItem = NSMenuItem(title: "Discard recording…", action: #selector(discardClicked), keyEquivalent: "")
+        menu.addItem(discardItem)
+
         skipItem = NSMenuItem(
             title: "Skip this meeting", action: #selector(skipClicked), keyEquivalent: ""
         )
@@ -181,7 +188,7 @@ final class MenuBarController {
         )
         menu.addItem(quit)
 
-        for item in [processingItem, showControls, warningHistory, automaticItem, screenVideoItem, toggleItem, pauseItem, skipItem, retryItem, openFolder, reviewItem, transcriptionRetryItem, cancelTranscriptionItem, settings, about, updates, quit] {
+        for item in [processingItem, showControls, warningHistory, automaticItem, screenVideoItem, toggleItem, pauseItem, discardItem, skipItem, retryItem, openFolder, reviewItem, transcriptionRetryItem, cancelTranscriptionItem, settings, about, updates, quit] {
             item.target = self
         }
 
@@ -191,7 +198,7 @@ final class MenuBarController {
             menu.removeAllItems()
             let sections: [(String, [NSMenuItem])] = [
                 ("Quill", [about, updates, .separator(), settings, .separator(), quit]),
-                ("Recording", [toggleItem, pauseItem, .separator(), automaticItem, screenVideoItem,
+                ("Recording", [toggleItem, pauseItem, discardItem, .separator(), automaticItem, screenVideoItem,
                                skipItem, retryItem, .separator(), showControls]),
                 ("Meetings", [transcriptionLabel, cancelTranscriptionItem, reviewItem, openFolder, transcriptionRetryItem, .separator(), warningHistory])
             ]
@@ -213,6 +220,7 @@ final class MenuBarController {
             self.bindRecordingAction()
             self.bindTranscriptionAction()
             self.menuIsTracking = true
+            self.refresh()
         }
         menuDelegate.onDidClose = { [weak self] in self?.menuIsTracking = false }
 
@@ -257,6 +265,8 @@ final class MenuBarController {
         renderedIsRecording = captureIsOccupied
         renderedPaused = statusSnapshot?.phase == .paused
         renderedPauseEnabled = statusSnapshot?.canChangePause == true
+        // The floating panel identifies the specific held review. Menu discard is for live capture.
+        renderedDiscardTarget = statusSnapshot?.phase == .review ? nil : statusSnapshot?.discardTarget
     }
 
     private func refresh() {
@@ -276,6 +286,8 @@ final class MenuBarController {
             : renderedPaused ? "Resume recording" : "Pause recording"
         pauseItem.isHidden = statusSnapshot?.phase != .recording && !paused && !changingPause
         pauseItem.isEnabled = renderedPauseEnabled && statusSnapshot?.canChangePause == true
+        discardItem.isHidden = renderedDiscardTarget == nil
+        discardItem.isEnabled = renderedDiscardTarget != nil && renderedDiscardTarget == statusSnapshot?.discardTarget
         pauseItem.toolTip = renderedPaused ? "Continue the current recording." : "Pause all recording tracks."
         automaticItem.state = options.recordAutomatically ? .on : .off
         automaticItem.isEnabled = options.configurationEnabled
@@ -360,6 +372,10 @@ final class MenuBarController {
     @objc private func pauseClicked() {
         guard renderedPauseEnabled, let renderedStopID, let renderedStopRevision else { return }
         onPauseRecording?(renderedStopID, renderedStopRevision, renderedPaused)
+    }
+    @objc private func discardClicked() {
+        renderedDiscardTarget?.request(current: statusSnapshot?.discardTarget, confirm: confirmDiscard,
+                                       discard: onDiscardRecording)
     }
     @objc private func automaticClicked() {
         guard options.configurationEnabled else { return }

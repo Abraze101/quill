@@ -53,6 +53,8 @@ final class AppController {
     private var audioStarted = false
     private var requestedScreenVideo = false
     private var cancelStart = false
+    private var discardRequested = false
+    private let moveToTrash: (URL) throws -> Void
     private var screenRecorder: ScreenVideoRecorder?
     private var screenURL: URL?
     private var screenError: String?
@@ -84,7 +86,9 @@ final class AppController {
     private var driveAccountBusy = false
     private var driveAccountIssue: String?
 
-    init(root: URL, warningHistory: RecordingWarningHistory = RecordingWarningHistory()) {
+    init(root: URL, warningHistory: RecordingWarningHistory = RecordingWarningHistory(),
+         moveToTrash: @escaping (URL) throws -> Void = RecordingCrashRecovery.trashRecording) {
+        self.moveToTrash = moveToTrash
         self.root = root
         self.warningHistory = warningHistory
         for menu in menus { configureActions(for: menu) }
@@ -92,6 +96,7 @@ final class AppController {
         recordingControls.onSettings = { [weak self] in self?.showSettings() }
         recordingControls.onOpenFolder = { [weak self] _ in self?.openReviewFolder() }
         recordingControls.onStop = { [weak self] id, revision in self?.stopDisplayedRecording(id, revision: revision) }
+        recordingControls.onDiscard = { [weak self] id, revision in self?.discardDisplayedRecording(id, revision: revision) }
         recordingControls.onPause = { [weak self] id, revision, paused in
             self?.pauseDisplayedRecording(id, revision: revision, expectedPaused: paused)
         }
@@ -193,7 +198,11 @@ final class AppController {
             onWake: { [weak self] in self?.reconcileSystemWake() })
         // RunInstanceLock is held before this controller is constructed. The
         // per-session lease additionally prevents touching a live capture.
-        let recovery = RecordingCrashRecovery.recoverPending(root: root)
+        let recovery = RecordingCrashRecovery.recoverPending(root: root, moveToTrash: moveToTrash)
+        if recovery.discardFailures > 0 {
+            notifyUser(title: "Quill — couldn’t finish discarding a recording",
+                       body: "Check that the recordings folder and its Trash are available, then reopen Quill to retry.")
+        }
         if recovery.recovered > 0 {
             notifyUser(title: "Quill — interrupted recording recovered",
                        body: "Saved audio is ready for local review. Transcription, notes and Drive filing wait for your decision.")
@@ -212,6 +221,7 @@ final class AppController {
     private func configureActions(for menu: MenuBarController) {
         menu.onToggle = { [weak self] in self?.toggle() }
         menu.onStopRecording = { [weak self] id, revision in self?.stopDisplayedRecording(id, revision: revision) }
+        menu.onDiscardRecording = { [weak self] id, revision in self?.discardDisplayedRecording(id, revision: revision) }
         menu.onPauseRecording = { [weak self] id, revision, paused in
             self?.pauseDisplayedRecording(id, revision: revision, expectedPaused: paused)
         }
@@ -397,6 +407,57 @@ final class AppController {
         toggle()
     }
 
+    private func discardDisplayedRecording(_ id: String, revision: Int?) {
+        guard let uuid = UUID(uuidString: id) else { return }
+        if phase == .idle {
+            guard revision == nil, let dir = localReviews.first,
+                  let record = try? RecordingReviewGate.read(session: dir),
+                  record.sessionID == uuid, record.reviewStatus == .pending else { return }
+            guard prepareDiscard(dir, id: uuid) else { return }
+            do {
+                try RecordingCrashRecovery.completeDiscard(session: dir, sessionID: uuid, moveToTrash: moveToTrash)
+            } catch { reportDiscardFailure() }
+            reloadLocalReviews()
+            refreshUI()
+            return
+        }
+        guard phase == .starting || hasActiveRecording, !cancelStart,
+              (safety?.sessionID ?? pendingStartID) == uuid, revision == recordingActionRevision else { return }
+        if let session, !prepareDiscard(session.dir, id: uuid) { return }
+        discardRequested = true
+        if phase == .starting { cancelPendingStart() }
+        else { requestStop(manually: true) }
+    }
+
+    private func prepareDiscard(_ directory: URL, id: UUID) -> Bool {
+        do {
+            try RecordingCrashRecovery.requestDiscard(session: directory, sessionID: id)
+            return true
+        } catch {
+            notifyUser(title: "Quill — discard unavailable",
+                       body: "The discard decision could not be saved. Check the recordings folder and try again.")
+            return false
+        }
+    }
+
+    private func reportDiscardFailure() {
+        notifyUser(title: "Quill — couldn’t move the recording to Trash",
+                   body: "Check the recordings folder. Quill will retry a saved discard when you reopen it.")
+    }
+
+    private func finishDiscard() {
+        if let session, let safety {
+            captureLease = nil
+            do {
+                try RecordingCrashRecovery.completeDiscard(session: session.dir, sessionID: safety.sessionID,
+                                                           moveToTrash: moveToTrash)
+            } catch { reportDiscardFailure() }
+            meetingAutomation.recordingStopped(id: session.dir.path, manually: false)
+        }
+        screenError = nil
+        resetSession()
+    }
+
     /// UI actions bind to the displayed session and pause state. A late click
     /// can never resume a stopped session or toggle the next recording.
     private func pauseDisplayedRecording(_ id: String, revision: Int, expectedPaused: Bool) {
@@ -574,7 +635,7 @@ final class AppController {
                 let recorder = ScreenVideoRecorder()
                 screenRecorder = recorder
                 recorder.onFailure = { [weak self, weak newSession] message in
-                    guard let self, let newSession, self.session === newSession else { return }
+                    guard let self, let newSession, self.session === newSession, !discardRequested else { return }
                     screenError = message
                     addSafetyReason(message)
                     notifyUser(title: "quill — screen recording needs attention", body: message)
@@ -621,6 +682,8 @@ final class AppController {
             if screenRecorder?.needsCleanup == true {
                 phase = .attention
                 refreshUI()
+            } else if discardRequested {
+                finishDiscard()
             } else {
                 if let session, let safety {
                     try? RecordingReviewGate.finish(session: session.dir, sessionID: safety.sessionID,
@@ -699,6 +762,7 @@ final class AppController {
     }
 
     private func completeSession() async {
+        if discardRequested { finishDiscard(); return }
         guard let session, audioStarted else { resetSession(); return }
         do {
             try await session.finalize(screen: screenURL, screenStartedAt: screenURL == nil ? nil : screenRecorder?.startedAt,
@@ -753,6 +817,7 @@ final class AppController {
         systemAudioStatus = .recording
         systemInterruptionNotified = false
         cancelStart = false
+        discardRequested = false
         safety = nil
         pendingStartID = nil
         safetyStartedAt = nil
@@ -922,7 +987,7 @@ final class AppController {
             if screenError != nil { options.stateOverride = "Recording needs attention · open Settings" }
             if uncoveredMeeting != nil { options.stateOverride = "Meeting is not recording" }
         case .starting:
-            options.stateOverride = cancelStart ? "Cancelling recording…"
+            options.stateOverride = discardRequested ? "Discarding recording…" : cancelStart ? "Cancelling recording…"
                 : requestedScreenVideo ? "Starting audio + screen · waiting for video…" : "Starting audio recording…"
             options.recordingActionTitle = "Cancel recording"
             options.recordingActionEnabled = !cancelStart
@@ -947,8 +1012,9 @@ final class AppController {
             options.stateOverride = "\(label) · \(Self.format(elapsedInterval))"
             options.recordingActionTitle = "Stop & save"
         case .stopping:
-            options.stateOverride = "Saving recording…"
-            options.recordingActionTitle = "Saving recording…"
+            let label = discardRequested ? "Discarding recording…" : "Saving recording…"
+            options.stateOverride = label
+            options.recordingActionTitle = label
             options.recordingActionEnabled = false
         case .attention:
             options.stateOverride = "Screen capture needs attention"
@@ -1148,7 +1214,9 @@ final class AppController {
 
     private func showCaptureAttention() {
         showInformation("Screen capture needs attention",
-            "macOS has not confirmed that this recording stopped. Use the macOS recording indicator to stop Quill sharing. Quill will finish saving when capture ends.")
+            "Use the macOS recording indicator to stop Quill sharing. "
+                + (discardRequested ? "Quill will move the recording to Trash when capture ends."
+                    : "Quill will finish saving when capture ends."))
     }
 
     private func showInformation(_ title: String, _ message: String) {
@@ -1209,9 +1277,11 @@ final class AppController {
 
     private func reloadLocalReviews() {
         let keptRecoveryFolders = Set(UserDefaults.standard.stringArray(forKey: "QuillKeptLocalRecoveryFolders") ?? [])
-        localReviews = RecordingReviewGate.pendingSessions(root: root).filter {
-            $0.resolvingSymlinksInPath().standardizedFileURL != session?.dir.resolvingSymlinksInPath().standardizedFileURL
-                && !keptRecoveryFolders.contains($0.standardizedFileURL.path)
+        localReviews = RecordingReviewGate.pendingSessions(root: root).filter { dir in
+            if let record = try? RecordingReviewGate.read(session: dir),
+               RecordingCrashRecovery.discardPending(session: dir, sessionID: record.sessionID) { return false }
+            return dir.resolvingSymlinksInPath().standardizedFileURL != session?.dir.resolvingSymlinksInPath().standardizedFileURL
+                && !keptRecoveryFolders.contains(dir.standardizedFileURL.path)
         }
     }
 
@@ -1406,7 +1476,7 @@ final class AppController {
             controlPhase = .starting
             stopEnabled = !cancelStart && controlSessionID != nil
             detail = (safetyReasons.isEmpty ? "" : safetyReasons.joined(separator: " ") + " ")
-                + (cancelStart ? "Cancelling capture…" : "Waiting for capture to start.")
+                + (discardRequested ? "Discarding recording…" : cancelStart ? "Cancelling capture…" : "Waiting for capture to start.")
         case .recording:
             controlPhase = .recording
             stopEnabled = true
@@ -1457,7 +1527,7 @@ final class AppController {
         case .stopping:
             controlPhase = .stopping
             detail = (safetyReasons.isEmpty ? "" : safetyReasons.joined(separator: " ") + " ")
-                + "Keep Quill open until saving finishes."
+                + (discardRequested ? "Moving this recording to Trash. Keep Quill open." : "Keep Quill open until saving finishes.")
             microphoneStatus = "Stopped"
             systemAudioStatus = "Stopping"
             videoStatus = requestedScreenVideo ? "Saving" : "Off"
@@ -1475,7 +1545,7 @@ final class AppController {
             videoStatus: videoStatus, detail: detail, warningRevision: warningRevision,
             actionRevision: safety == nil ? (pendingStartID == nil ? nil : 1) : recordingActionRevision, countdownSeconds: countdownSeconds, pendingReviews: localReviews.count,
             stopEnabled: stopEnabled, processEnabled: processEnabled, captureNeedsAttention: captureNeedsAttention,
-            keepLocalEnabled: true, pauseEnabled: canChangePause)
+            keepLocalEnabled: true, pauseEnabled: canChangePause, isDiscarding: discardRequested)
         var warnings: [RecordingWarningHistory.Warning] = []
         let observingCapture = phase != .idle
         if observingCapture && (snapshot.captureNeedsAttention || snapshot.phase == .attention) {

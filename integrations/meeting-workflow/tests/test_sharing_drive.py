@@ -197,6 +197,23 @@ class SharingDriveTests(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.drive.counter, 1)
 
+    def test_legacy_timestamp_hashes_preserve_draft_content_and_revision_checks(self):
+        template = self.drive.documents[SharingFake.TEMPLATE]
+        template.update(created_time='2026-01-01', modified_time='2026-02-01')
+        self.snapshot['template_sha256'] = native_template_sha256(template, include_connector_timestamps=True)
+        draft = self.prepare()
+        document = self.drive.documents[draft['document_id']]
+        document.update(created_time='2026-03-01', modified_time='2026-03-02')
+        draft['content_hash'] = native_template_sha256(document, include_connector_timestamps=True)
+        self.adapter.verify(self.snapshot, draft, guard=self.guard)
+        document['revisionId'] += '-later'
+        with self.assertRaisesRegex(SharingNeedsReview, 'draft changed'):
+            self.adapter.verify(self.snapshot, draft, guard=self.guard)
+        document['revisionId'] = draft['revision']
+        document['body'] = {'content': []}
+        with self.assertRaisesRegex(SharingNeedsReview, 'draft changed'):
+            self.adapter.verify(self.snapshot, draft, guard=self.guard)
+
     def test_lost_edit_after_write_reconciles_exact_copy(self):
         self.drive.fail_edit = "after"
         with self.assertRaises(SimulatedTransportFailure):

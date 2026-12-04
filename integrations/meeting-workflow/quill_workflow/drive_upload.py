@@ -78,13 +78,16 @@ def verified_permission_owner(permissions, shared, *, owner=None, reader_emails=
     return actual_owner
 
 
-def native_template_sha256(document):
+def native_template_sha256(document, *, include_connector_timestamps=False):
     """Pin native template content/styles while ignoring identity and revisions."""
+    # A copied document has its own title and connector-provided Drive timestamps.
+    ignored_root = {"title"} if include_connector_timestamps else {"title", "created_time", "modified_time"}
+
     def stable(value, root=False):
         if isinstance(value, dict):
             return {key: stable(item) for key, item in value.items()
                     if key not in {"documentId", "document_url", "url", "revisionId"}
-                    and not (root and key == "title")
+                    and not (root and key in ignored_root)
                     # Connector versions may expose an absent optional native
                     # dropdown map as null. Actual definitions remain pinned.
                     and not (key == "dropdownDefinitions" and item is None)}
@@ -92,6 +95,13 @@ def native_template_sha256(document):
             return [stable(item) for item in value]
         return value
     return _hash(stable(document, root=True))
+
+
+def matches_native_template_hash(document, expected):
+    """Older approvals may include the connector timestamps of this exact document."""
+    return (native_template_sha256(document) == expected
+            or (("created_time" in document or "modified_time" in document)
+                and native_template_sha256(document, include_connector_timestamps=True) == expected))
 
 
 def _id(value):
@@ -645,7 +655,7 @@ class DriveUploader:
                 self._verify_access(template_info, owner, mime=DOCUMENT_MIME)
                 template_document = self._call("get_document", {"document_id": template_document_id})
                 if (template_document.get("documentId") != template_document_id
-                        or native_template_sha256(template_document) != template_sha256):
+                        or not matches_native_template_hash(template_document, template_sha256)):
                     raise UploadNeedsReview("The saved native template changed; create an explicit template revision")
                 try:
                     # Validate every placeholder and the complete payload before
@@ -683,7 +693,7 @@ class DriveUploader:
                     revision = current.get("revisionId")
                     if not isinstance(revision, str) or not revision:
                         raise UploadNeedsReview("Native template editing requires the copied document revision")
-                    if native_template_sha256(current) != template_sha256:
+                    if native_template_sha256(current) != native_template_sha256(template_document):
                         raise UploadNeedsReview("The native copy differs from the frozen template; review its saved copy")
                     try:
                         requests = plan_requests(current, template_payload)
@@ -691,8 +701,10 @@ class DriveUploader:
                             raise ValueError("The native copy no longer matches the frozen template")
                     except ValueError as error:
                         raise UploadNeedsReview(str(error)) from error
+                    # Keep the approved original for readback and sharing checks.
+                    # Its saved fingerprint can include its own Drive timestamps.
                     fill = {"state": "planned", "revision": revision, "requests": requests,
-                            "template_document": current}
+                            "template_document": template_document}
                     op["fill"] = fill
                     save()
                 validate_ancestors()

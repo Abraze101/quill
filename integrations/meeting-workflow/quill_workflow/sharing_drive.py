@@ -14,7 +14,7 @@ import time
 from . import native_template as native
 from .codex_sharing_transport import recipient_email
 from .drive_upload import (DOCUMENT_MIME, FOLDER_MIME, METADATA_FIELDS,
-                           native_template_sha256)
+                           matches_native_template_hash, native_template_sha256)
 from .pipeline import NeedsConfiguration
 
 
@@ -279,7 +279,7 @@ class SharingDrive:
             return copy.deepcopy(journal["draft"])
         template = self._document(snapshot["template_document_id"], guard)
         self._permissions(self._metadata(snapshot["template_document_id"], guard), snapshot["owner"])
-        if native_template_sha256(template) != snapshot["template_sha256"]:
+        if not matches_native_template_hash(template, snapshot["template_sha256"]):
             raise SharingNeedsReview("The approved blank notes template changed")
         notes_plan(template, snapshot["notes_payload"])
         op = journal["copy"]
@@ -378,7 +378,7 @@ class SharingDrive:
         permissions = self._permissions(item, snapshot["owner"], recipients)
         document = self._document(identity, guard)
         if (_revision(document) != draft.get("revision")
-                or native_template_sha256(document) != draft.get("content_hash")):
+                or not matches_native_template_hash(document, draft.get("content_hash"))):
             raise SharingNeedsReview("The notes draft changed after preview; review it again before sharing")
         guard()
         return {"document_id": identity, "permissions": permissions, "revision": _revision(document)}

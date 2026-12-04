@@ -13,11 +13,13 @@ enum RecordingCrashRecovery {
     static let recoveryReason = "Recording recovered after an unexpected interruption. Review before processing."
     private static let screenRecoveryError = "Screen video was interrupted and could not be finalized. The original file is preserved locally."
     private static let maximumJSONSize = 100_000
+    private static let discardPrefix = ".quill-discard-"
 
     struct Summary: Sendable {
         var recovered = 0
         var skipped = 0
         var failed = 0
+        var discardFailures = 0
     }
 
     enum RecoveryError: Error { case unavailable, busy, invalidJournal, identityMismatch, missingMedia }
@@ -83,11 +85,92 @@ enum RecordingCrashRecovery {
                             sessionID: sessionID, journal: journal)
     }
 
-    static func recoverPending(root: URL) -> Summary {
+    /// Persist the decision outside the capture folder. Putting a discarded
+    /// recording back from Trash must not cause a second discard at launch.
+    static func requestDiscard(session: URL, sessionID: UUID) throws {
+        let directory = try Directory(session)
+        let gate = try readGate(directory)
+        guard gate.sessionID == sessionID, gate.reviewStatus == .pending else {
+            throw RecoveryError.identityMismatch
+        }
+        let root = try Directory(session.deletingLastPathComponent())
+        let name = discardPrefix + sessionID.uuidString
+        let data = Data(session.lastPathComponent.utf8)
+        do { try root.publish(data, name: name) }
+        catch {
+            // An earlier attempt may already have published this same intent.
+            try root.requireUnchanged(name, expected: data)
+        }
+        // The marker commits this decision. Active or pending-review media
+        // already blocks processing; cleanup must verify keptLocal before moving.
+        try? RecordingReviewGate.decide(session: session, sessionID: sessionID, status: .keptLocal)
+    }
+
+    static func discardPending(session: URL, sessionID: UUID) -> Bool {
+        guard let root = try? Directory(session.deletingLastPathComponent()) else { return false }
+        let marker = discardPrefix + sessionID.uuidString
+        return (try? root.read(marker)) == Data(session.lastPathComponent.utf8)
+    }
+
+    static func trashRecording(_ url: URL) throws {
+        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+
+    static func completeDiscard(session: URL, sessionID: UUID, moveToTrash: (URL) throws -> Void) throws {
+        let root = try Directory(session.deletingLastPathComponent())
+        let name = discardPrefix + sessionID.uuidString
+        let data = Data(session.lastPathComponent.utf8)
+        try root.requireUnchanged(name, expected: data)
+        let directory = try Directory(session)
+        guard try readGate(directory).sessionID == sessionID else { throw RecoveryError.identityMismatch }
+        let capture = try FileLock(directory, name: captureLockFilename, exclusive: true)
+        let files = try FileLock(directory, name: RecordingReviewGate.processingLockFilename, exclusive: true)
+        defer { withExtendedLifetime((capture, files)) {} }
+        let record = try readGate(directory)
+        guard record.sessionID == sessionID, record.reviewStatus != .approved else {
+            throw RecoveryError.identityMismatch
+        }
+        if record.reviewStatus != .keptLocal {
+            try RecordingReviewGate.decide(session: session, sessionID: sessionID, status: .keptLocal)
+        }
+        if directory.exists(journalFilename) {
+            try directory.remove(journalFilename, expected: directory.read(journalFilename))
+        }
+        try directory.checkAvailable()
+        try moveToTrash(directory.url)
+        try root.remove(name, expected: data)
+    }
+
+    private static func resumeDiscards(root: Directory, entries: [URL], moveToTrash: (URL) throws -> Void) -> Int {
+        var failures = 0
+        for marker in entries where marker.lastPathComponent.hasPrefix(discardPrefix) {
+            let name = marker.lastPathComponent
+            do {
+                guard let id = UUID(uuidString: String(name.dropFirst(discardPrefix.count))),
+                      name == discardPrefix + id.uuidString else { throw RecoveryError.invalidJournal }
+                let data = try root.read(name)
+                guard let folder = String(data: data, encoding: .utf8), !folder.isEmpty,
+                      folder != ".", folder != "..", !folder.contains("/"), !folder.contains("\0") else {
+                    throw RecoveryError.invalidJournal
+                }
+                let url = root.url.appendingPathComponent(folder, isDirectory: true)
+                if root.exists(folder), try readGate(Directory(url)).sessionID == id {
+                    try completeDiscard(session: url, sessionID: id, moveToTrash: moveToTrash)
+                } else {
+                    // The move completed before a previous process could clear its intent.
+                    try root.remove(name, expected: data)
+                }
+            } catch { failures += 1 }
+        }
+        return failures
+    }
+
+    static func recoverPending(root: URL, moveToTrash: (URL) throws -> Void = trashRecording) -> Summary {
         var summary = Summary()
         guard let rootDirectory = try? Directory(root),
               let sessions = try? FileManager.default.contentsOfDirectory(at: root,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return summary }
+        summary.discardFailures = resumeDiscards(root: rootDirectory, entries: sessions, moveToTrash: moveToTrash)
         for session in sessions.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let values = try? session.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
                   values.isDirectory == true, values.isSymbolicLink != true else { continue }
@@ -95,6 +178,9 @@ enum RecordingCrashRecovery {
                 try rootDirectory.checkAvailable()
                 let directory = try Directory(session)
                 guard directory.exists(journalFilename) else { continue }
+                if let gate = try? readGate(directory), discardPending(session: session, sessionID: gate.sessionID) {
+                    continue
+                }
                 // Reject malformed nodes before making any new files.
                 _ = try directory.read(journalFilename)
                 let capture = try FileLock(directory, name: captureLockFilename, exclusive: true)
