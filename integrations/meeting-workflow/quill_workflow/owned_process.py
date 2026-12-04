@@ -50,8 +50,16 @@ def stop_process_group(process, grace_seconds=2):
         except ProcessLookupError:
             return False
         except PermissionError:
-            if sys.platform == "darwin" and process.poll() is not None and _darwin_group_finished(process.pid):
-                return False
+            if sys.platform == "darwin":
+                # An exiting child can stop accepting signals just before
+                # waitpid reports its status. Give it a moment to finish.
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if process.returncode is not None and _darwin_group_finished(process.pid):
+                    return False
             raise
         return True
 

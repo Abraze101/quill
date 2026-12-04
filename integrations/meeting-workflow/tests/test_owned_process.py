@@ -48,12 +48,34 @@ class OwnedProcessTests(unittest.TestCase):
     def test_live_leader_denial_propagates_without_additional_signals(self):
         process = Mock(pid=12345, returncode=None)
         process.poll.return_value = None
-        with patch("quill_workflow.owned_process.os.killpg", side_effect=PermissionError) as send, \
+        process.wait.side_effect = subprocess.TimeoutExpired("still running", 0.1)
+        with patch("quill_workflow.owned_process.sys.platform", "darwin"), \
+             patch("quill_workflow.owned_process.os.killpg", side_effect=PermissionError) as send, \
              patch("quill_workflow.owned_process.subprocess.run") as inspect_group:
             with self.assertRaises(PermissionError):
                 stop_process_group(process)
             send.assert_called_once_with(process.pid, signal.SIGTERM)
             inspect_group.assert_not_called()
+
+    def test_darwin_denial_while_leader_is_exiting_checks_for_remaining_children(self):
+        for group_finished in (False, True):
+            with self.subTest(group_finished=group_finished):
+                process = Mock(pid=12345, returncode=None)
+                process.poll.return_value = None
+                def finish(timeout=None):
+                    process.returncode = 0
+                    return 0
+                process.wait.side_effect = finish
+                with patch("quill_workflow.owned_process.sys.platform", "darwin"), \
+                     patch("quill_workflow.owned_process.os.killpg", side_effect=PermissionError) as send, \
+                     patch("quill_workflow.owned_process._darwin_group_finished", return_value=group_finished) as inspect:
+                    if group_finished:
+                        stop_process_group(process)
+                    else:
+                        with self.assertRaises(PermissionError):
+                            stop_process_group(process)
+                    inspect.assert_called_once_with(process.pid)
+                    send.assert_called_once_with(process.pid, signal.SIGTERM)
 
     def test_recycled_pid_cannot_receive_a_group_signal(self):
         process = Mock(pid=12345, returncode=0)
