@@ -26,11 +26,7 @@ final class MeetingAutomationController {
         guard Config.meetingAutomationEnabled() else { return nil }
         return machine.failedStartToRetry(now: Date().timeIntervalSince1970)
     }
-    var canSkipMeeting: Bool {
-        if !joinedSignals().isEmpty { return true }
-        if case .meeting = machine.recording?.owner { return true }
-        return false
-    }
+    var meetingToSkip: String? { machine.meetingToSkip(now: Date().timeIntervalSince1970) }
 
     func joinedSignals() -> [MeetingSignal] {
         let now = Date().timeIntervalSince1970
@@ -59,11 +55,12 @@ final class MeetingAutomationController {
         saveSkips()
     }
 
-    func retryFailedStart(meeting: String) {
+    func retryFailedStart(meeting: String, requireCurrentSelection: Bool = false) {
         guard let onStart else { return }
         let now = Date().timeIntervalSince1970
         machine.enabled = Config.meetingAutomationEnabled()
         for signal in store.read(now: now) { machine.ingest(signal, now: now) }
+        if requireCurrentSelection, machine.failedStartToRetry(now: now) != meeting { return }
         guard case .start(let selected) = machine.retryFailedStart(meeting: meeting, now: now) else { return }
         saveSkips()
         onStart(selected)
@@ -101,10 +98,11 @@ final class MeetingAutomationController {
         saveSkips()
     }
 
-    func skip(meeting: String) {
+    func skip(meeting: String, requireCurrentSelection: Bool = false) {
         let now = Date().timeIntervalSince1970
         for signal in store.read(now: now) { machine.ingest(signal, now: now) }
-        if case .stop(let id) = machine.skip(meeting: meeting, now: now) { onStop?(id) }
+        if case .stop(let id) = machine.skip(meeting: meeting, now: now,
+                                              requireCurrentSelection: requireCurrentSelection) { onStop?(id) }
         saveSkips()
     }
 

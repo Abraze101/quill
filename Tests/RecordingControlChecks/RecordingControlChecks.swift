@@ -10,15 +10,17 @@ struct RecordingControlChecks {
         checkRecordingHeartbeat()
         checkTranscriptionRetryMenu()
         checkTranscriptionCancellationMenus()
-        checkWarningHistoryMenu()
+        checkFeatherMenu()
         checkApplicationMenus()
         await checkUpdateControls()
+        checkSecondarySettingsActions()
         let suiteName = "com.digimata.quill.control-tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let control = RecordingStatusController(defaults: defaults, displayUpdates: false)
         guard let panel = app.windows.first(where: { $0.title == "Quill recording controls" }),
               let content = panel.contentView else { fatalError("Recording panel missing") }
+        checkExplicitPanelOpen(control, content: content)
         checkDiscardControls(control, content: content)
         let stop = button("quill-status-stop", in: content)
         let compactStop = button("quill-status-compact-stop", in: content)
@@ -41,12 +43,8 @@ struct RecordingControlChecks {
         expect(stop.isEnabled && !stop.isHiddenOrHasHiddenAncestor, "Recording needs a visible Stop")
         checkStableRecordingClock(control, panel: panel, content: content)
         control.update(initial)
-        var historyRequests = 0
-        control.onWarningHistory = { historyRequests += 1 }
-        let history = button("quill-status-warning-history", in: content)
-        expect(!history.isHiddenOrHasHiddenAncestor, "Expanded controls must expose recent warnings")
-        history.performClick(nil)
-        expect(historyRequests == 1 && stopped.isEmpty, "Warning history must not change capture")
+        expect(!allViews(content).contains { $0.accessibilityIdentifier() == "quill-status-warning-history" },
+               "Expanded recording controls keep warning history in diagnostics")
         let firstStop = stop.onClick
         control.update(.init(phase: .recording, sessionID: "second", elapsed: "00:00:03", actionRevision: 5, stopEnabled: true))
         firstStop?()
@@ -276,6 +274,27 @@ struct RecordingControlChecks {
     }
 
     @MainActor
+    static func checkExplicitPanelOpen(_ controller: RecordingStatusController, content: NSView) {
+        let session = RecordingStatusSnapshot(phase: .recording, sessionID: "menu-test", actionRevision: 1, stopEnabled: true)
+        controller.update(session)
+        let disclosure = allViews(content).compactMap { $0 as? RecordingActionButton }.first {
+            $0.accessibilityLabel() == "Collapse recording controls"
+        }!
+        disclosure.performClick(nil)
+        let stop = button("quill-status-stop", in: content)
+        expect(stop.isHiddenOrHasHiddenAncestor, "The saved compact preference must collapse a recording")
+        controller.show(userInitiated: true)
+        expect(!stop.isHiddenOrHasHiddenAncestor, "Opening controls must reveal the expanded recording")
+        controller.update(session)
+        expect(!stop.isHiddenOrHasHiddenAncestor, "A refresh must keep the opened panel expanded")
+        controller.update(.init())
+        controller.update(.init(phase: .recording, sessionID: "subsequent", actionRevision: 1, stopEnabled: true))
+        expect(stop.isHiddenOrHasHiddenAncestor, "The next recording must use the saved compact preference")
+        disclosure.performClick(nil)
+        controller.update(.init())
+    }
+
+    @MainActor
     static func checkStableRecordingClock(_ controller: RecordingStatusController, panel: NSWindow, content: NSView) {
         func state(_ elapsed: String, revision: Int = 20, attention: Bool = false) -> RecordingStatusSnapshot {
             .init(phase: .recording, sessionID: "clock-test", elapsed: elapsed,
@@ -439,7 +458,7 @@ struct RecordingControlChecks {
             "Application menu must retain About, Settings, and the standard Quit shortcut")
         let toggle = item("Start audio recording", in: recording)
         let pause = item("Pause recording", in: recording)
-        let automatic = item("Record automatically", in: recording)
+        let automatic = item("Record automatically · Audio only", in: recording)
         let video = item("Include screen video", in: recording)
         let controls = item("Show recording controls", in: recording)
         let skip = item("Skip this meeting", in: recording)
@@ -447,7 +466,6 @@ struct RecordingControlChecks {
         let review = item("Review meetings…", in: meetings)
         let folder = item("Open recordings folder", in: meetings)
         let retryTranscription = item("Retry unfinished transcriptions…", in: meetings)
-        let history = item("Recent warnings…", in: meetings)
         expect(toggle.keyEquivalent == "r" && folder.keyEquivalent == "o",
             "Application menus must retain recording and folder shortcuts")
         expect(pause.isHidden && !pause.isEnabled && retryMeeting.isHidden && !skip.isEnabled,
@@ -463,9 +481,8 @@ struct RecordingControlChecks {
         controller.onShowControls = { navigation.append("controls") }
         controller.onReviewMeetings = { navigation.append("review") }
         controller.onOpenFolder = { navigation.append("folder") }
-        controller.onWarningHistory = { navigation.append("history") }
         controller.onToggle = { starts += 1 }
-        controller.onSkipMeeting = { skips += 1 }
+        controller.onSkipMeeting = { meeting in expect(meeting == "failed-call", "Skip the displayed call"); skips += 1 }
         controller.onRetryMeeting = { meetingRetries.append($0) }
         controller.onRetryTranscriptions = { transcriptionRetries += 1 }
         controller.onAutomaticRecordingChange = { automaticChanges.append($0) }
@@ -478,18 +495,19 @@ struct RecordingControlChecks {
         options.pendingReviews = 2
         options.recordAutomatically = true
         options.includeScreenVideo = true
-        options.canSkipMeeting = true
+        options.meetingToSkip = "failed-call"
         options.failedMeetingToRetry = "failed-call"
         options.transcriptionRetryEnabled = true
         controller.updateOptions(options)
-        expect(review.title == "Review meetings (2)…" && review.isEnabled,
+        expect(review.title == "Review meetings (2 to file)…" && review.isEnabled,
             "Meetings menu must show pending reviews without losing its action")
         expect(toggle.title == "Start audio + screen" && automatic.state == .on && video.state == .on,
             "Recording menu must show the saved preferences and matching Start label")
         expect(skip.isEnabled && retryMeeting.isEnabled && !retryMeeting.isHidden && retryTranscription.isEnabled,
             "Eligible skip and retry actions must be available from application menus")
-        for item in [settings, controls, review, folder, history, quit] { invoke(item) }
-        expect(navigation == ["settings", "controls", "review", "folder", "history", "quit"],
+        expect(controls.isHidden && !controls.isEnabled, "Idle recording controls belong outside the menu")
+        for item in [settings, review, folder, quit] { invoke(item) }
+        expect(navigation == ["settings", "review", "folder", "quit"],
             "Application navigation must call the same existing handlers without changing capture")
         expect(starts == 0 && stops.isEmpty && pauses.isEmpty, "Navigation must not start, stop, or pause a recording")
         invoke(toggle); invoke(automatic); invoke(video); invoke(skip); invoke(retryMeeting); invoke(retryTranscription)
@@ -602,43 +620,83 @@ struct RecordingControlChecks {
     }
 
     @MainActor
-    static func checkWarningHistoryMenu() {
+    static func checkFeatherMenu() {
         let menu = NSMenu()
         let controller = MenuBarController(menu: menu)
-        guard let history = menu.item(withTitle: "Recent warnings…"), let action = history.action,
-              let controls = menu.item(withTitle: "Show recording controls") else {
-            fatalError("Warning history menu missing")
+        var options = MenuBarOptions()
+        options.recordAutomatically = true
+        options.reviewAvailable = true
+        options.pendingReviews = 8
+        options.processingTitle = "Waiting for company choice"
+        controller.updateOptions(options)
+        func visible() -> [String] {
+            menu.items.filter { !$0.isHidden && !$0.isSeparatorItem }.map(\.title)
         }
-        expect(history.isEnabled && history.keyEquivalent.isEmpty,
-            "Recent warnings should be available without a capture shortcut")
-        expect(menu.index(of: history) == menu.index(of: controls) + 1,
-            "Warning history belongs beside recording controls")
-        var historyRequests = 0, captureRequests = 0
-        controller.onWarningHistory = { historyRequests += 1 }
-        controller.onToggle = { captureRequests += 1 }
-        controller.onStopRecording = { _, _ in captureRequests += 1 }
-        controller.onPauseRecording = { _, _, _ in captureRequests += 1 }
-        NSApp.sendAction(action, to: history.target, from: history)
-        controller.updateStatus(.init(phase: .recording, sessionID: "menu-history", elapsed: "00:10:00",
-            actionRevision: 1, stopEnabled: true, pauseEnabled: true))
-        expect(history.isEnabled, "Reading warning history must remain available during recording")
-        NSApp.sendAction(action, to: history.target, from: history)
-        expect(historyRequests == 2 && captureRequests == 0,
-            "Warning history must open without toggling, stopping, or pausing capture")
+        let idle = ["Start audio recording", "Record automatically · Audio only", "Review meetings (8 to file)…",
+                    "Open recordings folder", "Settings…", "Check for Updates…", "Quit Quill"]
+        expect(visible() == idle, "Idle feather menu should contain exactly seven useful commands")
+        var calls: [String] = []
+        controller.onToggle = { calls.append("start") }
+        controller.onAutomaticRecordingChange = { calls.append($0 ? "auto on" : "auto off") }
+        controller.onReviewMeetings = { calls.append("review") }
+        controller.onOpenFolder = { calls.append("folder") }
+        controller.onSettings = { calls.append("settings") }
+        controller.onCheckForUpdates = { calls.append("update") }
+        controller.onQuit = { calls.append("quit") }
+        func invoke(_ title: String) {
+            let item = menu.item(withTitle: title)!
+            NSApp.sendAction(item.action!, to: item.target, from: item)
+        }
+        for title in idle { invoke(title) }
+        expect(calls == ["start", "auto off", "review", "folder", "settings", "update", "quit"],
+               "Every idle feather command must dispatch its own action")
+        options.includeScreenVideo = true
+        options.processingNeedsAttention = true
+        controller.updateOptions(options)
+        expect(visible().contains("Record automatically · Audio + screen")
+               && menu.item(withTitle: idle[2])?.subtitle == "Processing needs attention",
+               "Capture mode and filing alerts must appear on the corresponding actions")
+        options.reviewAvailable = false
+        controller.updateOptions(options)
+        invoke(idle[2])
+        expect(calls.last == "quit", "An unavailable review must not launch the Processing Center")
+        controller.updateStatus(.init(phase: .review, sessionID: "saved"))
+        controller.onShowControls = { calls.append("controls") }
+        invoke("Review saved recording…")
+        expect(calls.last == "controls", "Held recordings must reopen their local review")
+        controller.updateStatus(.init(phase: .recording, sessionID: "current", actionRevision: 1, stopEnabled: true))
+        invoke("Show recording controls")
+        expect(calls.suffix(2) == ["controls", "controls"], "Active recording controls must reopen from the feather")
+
+        controller.updateStatus(.init())
+        options.meetingToSkip = "first"
+        options.failedMeetingToRetry = "first"
+        controller.updateOptions(options)
+        controller.onSkipMeeting = { calls.append("skip " + $0) }
+        controller.onRetryMeeting = { calls.append("retry " + $0) }
+        let tracking = menu.delegate!
+        tracking.menuWillOpen?(menu)
+        options.meetingToSkip = "next"
+        options.failedMeetingToRetry = "next"
+        controller.updateOptions(options)
+        invoke("Skip this meeting"); invoke("Retry this meeting")
+        expect(calls.last == "controls", "A menu open across a call change must not skip or retry the next call")
+        tracking.menuDidClose?(menu)
+        tracking.menuWillOpen?(menu)
+        invoke("Skip this meeting"); invoke("Retry this meeting")
+        expect(calls.suffix(2) == ["skip next", "retry next"], "Reopening must bind actions to the current call")
+        tracking.menuDidClose?(menu)
     }
 
     @MainActor
     static func checkTranscriptionRetryMenu() {
-        let menu = NSMenu()
-        let controller = MenuBarController(menu: menu)
+        let controller = MenuBarController(layout: .application)
+        let menu = controller.menu.item(withTitle: "Meetings")!.submenu!
         guard let retry = menu.item(withTitle: "Retry unfinished transcriptions…"),
-              let action = retry.action,
-              let review = menu.item(withTitle: "Review meetings…") else {
+              let action = retry.action else {
             fatalError("Transcription retry menu missing")
         }
-        expect(menu.index(of: retry) == menu.index(of: review) + 1,
-            "Transcription retry belongs beside Review meetings")
-        expect(retry.keyEquivalent.isEmpty, "Transcription retry must not add a keyboard shortcut")
+        expect(retry.keyEquivalent.isEmpty, "Retry must not add a keyboard shortcut")
         expect(!retry.isEnabled, "Retry must remain disabled until AppController enables it")
         var calls = 0
         var options = MenuBarOptions()
@@ -671,6 +729,33 @@ struct RecordingControlChecks {
         NSApp.sendAction(action, to: retry.target, from: retry)
         expect(calls == 2, "A later eligible retry must be possible")
         controller.onRetryTranscriptions = nil
+    }
+
+    @MainActor
+    static func checkSecondarySettingsActions() {
+        let settings = SettingsWindowController()
+        let buttons = allViews(settings.window!.contentView!).compactMap { $0 as? NSButton }
+        let retry = buttons.first { $0.accessibilityIdentifier() == "quill-retry-transcriptions" }!
+        let warnings = buttons.first { $0.accessibilityIdentifier() == "quill-recent-warnings" }!
+        let about = buttons.first { $0.accessibilityIdentifier() == "quill-about" }!
+        var retries = 0, warningOpens = 0
+        settings.onRetryTranscriptions = { retries += 1 }
+        settings.onWarningHistory = { warningOpens += 1 }
+        var state = QuillSettingsState()
+        expect(!retry.isEnabled, "Unconfigured local transcription cannot be retried")
+        state.transcriptionRetryEnabled = true
+        settings.update(state)
+        retry.performClick(nil)
+        expect(retries == 1, "Settings retry must use the existing retry action")
+        state.transcriptionRetryInFlight = true
+        settings.update(state)
+        retry.performClick(nil)
+        expect(retries == 1 && !retry.isEnabled && retry.title == "Checking recordings…",
+               "Busy retry must remain identifiable and cannot launch again")
+        warnings.performClick(nil)
+        expect(warningOpens == 1, "Diagnostics must open warning history")
+        expect((about.target as? NSApplication) === NSApp && about.action == #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+               "About must open Quill’s standard version panel")
     }
 
     @MainActor

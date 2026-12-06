@@ -86,7 +86,7 @@ sh scripts/build-preview-app.sh
 ```
 
 The script retains its existing name but always builds and packages the release
-configuration. **About Quill…** in the feather menu shows the custom app's version
+configuration. **About Quill…** in Settings shows the custom app's version
 and build number from `Sources/quill/Info.plist`.
 
 Choose **Check for Updates…** in Quill. When a newer release includes a build

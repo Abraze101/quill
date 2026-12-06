@@ -61,6 +61,8 @@ struct QuillSettingsState {
     var processingDetail = ""
     var processingNeedsAttention = false
     var processingReviewAvailable = false
+    var transcriptionRetryEnabled = false
+    var transcriptionRetryInFlight = false
     var notesActive = false
     var canEnableNotes = false
     var driveDocumentsActive = false
@@ -88,6 +90,8 @@ final class SettingsWindowController: NSWindowController {
     var onChooseDriveAccount: (() -> Void)?
     var onSetupNotes: (() -> Void)?
     var onReviewProcessing: (() -> Void)?
+    var onRetryTranscriptions: (() -> Void)?
+    var onWarningHistory: (() -> Void)?
     var onNotesChange: ((Bool) -> Void)?
     var onDriveDocumentsChange: ((Bool) -> Void)?
     var onDriveRecordingsChange: ((Bool) -> Void)?
@@ -116,6 +120,7 @@ final class SettingsWindowController: NSWindowController {
     private let processingStatus = NSTextField(wrappingLabelWithString: "")
     private let processingDetail = NSTextField(wrappingLabelWithString: "")
     private let processingButton = NSButton(title: "Review processing…", target: nil, action: nil)
+    private let retryTranscriptionsButton = NSButton(title: "Retry unfinished transcriptions…", target: nil, action: nil)
     private let driveDocumentsStatus = NSTextField(wrappingLabelWithString: "")
     private let driveRecordingsStatus = NSTextField(wrappingLabelWithString: "")
     private let driveAccountStatus = NSTextField(wrappingLabelWithString: "")
@@ -321,6 +326,8 @@ final class SettingsWindowController: NSWindowController {
         processingDetail.stringValue = state.processingDetail
         processingDetail.isHidden = state.processingDetail.isEmpty
         processingButton.isEnabled = state.processingReviewAvailable
+        retryTranscriptionsButton.isEnabled = state.transcriptionRetryEnabled && !state.transcriptionRetryInFlight
+        retryTranscriptionsButton.title = state.transcriptionRetryInFlight ? "Checking recordings…" : "Retry unfinished transcriptions…"
         driveDocumentsStatus.stringValue = state.driveDocumentsStatus
         driveDocumentsStatus.isHidden = state.driveDocumentsStatus.isEmpty || state.driveDocumentsStatus == state.driveAccountStatus
         driveRecordingsStatus.stringValue = state.driveRecordingsStatus
@@ -503,6 +510,10 @@ final class SettingsWindowController: NSWindowController {
         add(row(label: "Processing", control: processingButton), to: root)
         add(detail(processingStatus), to: root)
         add(detail(processingDetail), to: root)
+        retryTranscriptionsButton.target = self
+        retryTranscriptionsButton.action = #selector(retryTranscriptionsClicked)
+        retryTranscriptionsButton.setAccessibilityIdentifier("quill-retry-transcriptions")
+        add(row(label: "Transcription", control: retryTranscriptionsButton), to: root)
         let notesButton = NSButton(title: "Configuration…", target: self, action: #selector(notesSetupClicked))
         notesButton.setAccessibilityLabel("Open meeting notes configuration")
         add(row(label: "Meeting notes & action items", control: notesButton), to: root)
@@ -549,13 +560,19 @@ final class SettingsWindowController: NSWindowController {
         loginSettingsButton.action = #selector(loginSettingsClicked)
         add(loginSettingsButton, to: root)
         add(separator(), to: root)
+        let warnings = NSButton(title: "Recent warnings…", target: self, action: #selector(warningsClicked))
+        warnings.setAccessibilityIdentifier("quill-recent-warnings")
+        add(row(label: "Diagnostics", control: warnings), to: root)
         updatesSection.orientation = .vertical
         updatesSection.alignment = .leading
         updatesSection.spacing = 6
         updateButton.target = self
         updateButton.action = #selector(checkForUpdates)
         updateButton.setAccessibilityIdentifier("quill-check-for-updates")
-        add(row(label: "Software updates", control: updateButton), to: updatesSection)
+        let about = NSButton(title: "About Quill…", target: NSApp, action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        about.setAccessibilityIdentifier("quill-about")
+        let softwareButtons = NSStackView(views: [about, updateButton])
+        add(row(label: "Software updates", control: softwareButtons), to: updatesSection)
         updateStatus.setAccessibilityIdentifier("quill-update-status")
         add(detail(updateStatus), to: updatesSection)
         updateStatus.isHidden = true
@@ -656,6 +673,11 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func notesSetupClicked() { onSetupNotes?() }
     @objc private func processingClicked() { onReviewProcessing?() }
+    @objc private func retryTranscriptionsClicked() {
+        guard state.transcriptionRetryEnabled, !state.transcriptionRetryInFlight else { return }
+        onRetryTranscriptions?()
+    }
+    @objc private func warningsClicked() { onWarningHistory?() }
     @objc private func driveSetupClicked() { onSetupConnection?(.googleDrive) }
     @objc private func chooseDriveAccountClicked() { onChooseDriveAccount?() }
 

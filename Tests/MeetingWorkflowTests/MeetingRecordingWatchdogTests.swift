@@ -212,6 +212,31 @@ final class MeetingRecordingWatchdogTests {
         expectEqual(automation.suppression.skipped, [])
     }
 
+    func testMenuSkipsOnlyOneEligibleMeetingOrItsOwnedRecording() {
+        var automation = MeetingAutomation()
+        automation.ingest(signal(at: 100), now: 100)
+        automation.ingest(signal(at: 100, source: "duplicate-tab"), now: 100)
+        expectEqual(automation.meetingToSkip(now: 101), "call-1")
+        automation.ingest(signal(at: 102, meeting: "call-2", source: "tab-2"), now: 102)
+        expectNil(automation.meetingToSkip(now: 102))
+        expectNil(automation.skip(meeting: "call-1", now: 102, requireCurrentSelection: true))
+        expectEqual(automation.skipped, [])
+        automation.didStart(id: "recording-one", owner: .meeting("call-1"))
+        expectEqual(automation.meetingToSkip(now: 103), "call-1")
+        expectNil(automation.skip(meeting: "call-2", now: 103, requireCurrentSelection: true))
+        expectEqual(automation.skip(meeting: "call-1", now: 125, requireCurrentSelection: true),
+                    .stop(recording: "recording-one"))
+        expectNil(automation.meetingToSkip(now: 125))
+        expectEqual(automation.skipped, ["call-1"])
+        automation.didStop(id: "recording-one", manually: false, now: 126)
+        automation.ingest(signal(at: 127), now: 127)
+        expectNil(automation.meetingToSkip(now: 127))
+        automation.ingest(signal(at: 127, meeting: "call-2", source: "tab-2"), now: 127)
+        expectEqual(automation.meetingToSkip(now: 127), "call-2")
+        expectNil(automation.skip(meeting: "call-1", now: 127, requireCurrentSelection: true))
+        expectEqual(automation.skipped, ["call-1"])
+    }
+
     func testReminderSkipOnlyClearsAfterEveryJoinedTabLeaves() {
         var automation = MeetingAutomation()
         automation.enabled = true
@@ -244,6 +269,7 @@ func runMeetingRecordingWatchdogChecks() {
         ("skip exact identity and failed start", tests.testReminderSkipIsBoundToOneMeetingAndConvertsOnlyItsFailedStart),
         ("skip preserves unrelated recordings", tests.testReminderSkipNeverStopsManualOrOtherMeetingRecording),
         ("skip rejects stale actions", tests.testReminderSkipRejectsLeftUnknownStaleAndDifferentCall),
+        ("menu skip targets one eligible call or its owned recording", tests.testMenuSkipsOnlyOneEligibleMeetingOrItsOwnedRecording),
         ("skip release requires every tab to leave", tests.testReminderSkipOnlyClearsAfterEveryJoinedTabLeaves)
     ]
     for (name, check) in checks { check(); print("PASS meeting watchdog \(name)") }

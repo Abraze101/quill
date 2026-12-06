@@ -92,7 +92,6 @@ final class AppController {
         self.root = root
         self.warningHistory = warningHistory
         for menu in menus { configureActions(for: menu) }
-        recordingControls.onWarningHistory = { [weak self] in self?.showWarningHistory() }
         recordingControls.onSettings = { [weak self] in self?.showSettings() }
         recordingControls.onOpenFolder = { [weak self] _ in self?.openReviewFolder() }
         recordingControls.onStop = { [weak self] id, revision in self?.stopDisplayedRecording(id, revision: revision) }
@@ -119,6 +118,8 @@ final class AppController {
             self?.savePreference { try Config.setShowInDock(enabled) }
         }
         settings.onReviewProcessing = { [weak self] in self?.reviewMeetings() }
+        settings.onRetryTranscriptions = { [weak self] in self?.retryTranscriptions() }
+        settings.onWarningHistory = { [weak self] in self?.showWarningHistory() }
         settings.onToggleRecording = { [weak self] in self?.toggle() }
         settings.onStopRecording = { [weak self] id, revision in self?.stopDisplayedRecording(id, revision: revision) }
         settings.onPauseRecording = { [weak self] id, revision, paused in
@@ -234,21 +235,19 @@ final class AppController {
         menu.onSettings = { [weak self] in self?.showSettings() }
         menu.onCheckForUpdates = { [weak self] in self?.settings.showUpdates() }
         menu.onShowControls = { [weak self] in self?.showRecordingControls() }
-        menu.onWarningHistory = { [weak self] in self?.showWarningHistory() }
         menu.onReviewMeetings = { [weak self] in self?.reviewMeetings() }
         menu.onAutomaticRecordingChange = { [weak self] enabled in
             self?.savePreference { try Config.setMeetingAutomationEnabled(enabled) }
         }
         menu.onIncludeScreenVideoChange = { [weak self] enabled in self?.setScreenVideo(enabled, revealSettings: enabled) }
-        menu.onSkipMeeting = { [weak self] in
-            guard let self else { return }
-            meetingAutomation.skipCurrent()
-            if phase == .starting, automaticMeeting != nil { cancelPendingStart() }
+        menu.onSkipMeeting = { [weak self] meeting in
+            guard let self, phase == .idle || phase == .recording || phase == .paused else { return }
+            meetingAutomation.skip(meeting: meeting, requireCurrentSelection: true)
             refreshUI()
         }
         menu.onRetryMeeting = { [weak self] meeting in
             guard let self, phase == .idle, !shuttingDown else { return }
-            meetingAutomation.retryFailedStart(meeting: meeting)
+            meetingAutomation.retryFailedStart(meeting: meeting, requireCurrentSelection: true)
             refreshUI()
         }
     }
@@ -372,7 +371,7 @@ final class AppController {
 
     func showRecordingControls() {
         refreshUI()
-        recordingControls.show()
+        recordingControls.show(userInitiated: true)
     }
 
     private func showWarningHistory() {
@@ -970,7 +969,7 @@ final class AppController {
         options.includeScreenVideo = phase == .idle ? Config.screenVideoEnabled() : requestedScreenVideo
         options.recordingActionTitle = options.includeScreenVideo ? "Start audio + screen" : "Start audio recording"
         options.recordingActionEnabled = !shuttingDown && sleepController?.isSleeping != true
-        options.canSkipMeeting = meetingAutomation.canSkipMeeting
+        options.meetingToSkip = meetingAutomation.meetingToSkip
         options.failedMeetingToRetry = phase == .idle ? meetingAutomation.failedMeetingToRetry : nil
         options.configurationEnabled = phase == .idle || phase == .recording || phase == .paused
         options.transcriptionRetryEnabled = canRetryTranscriptions
@@ -1097,6 +1096,8 @@ final class AppController {
         state.recordingRevision = safety == nil ? (pendingStartID == nil ? nil : 1) : recordingActionRevision
         state.checkInHours = Config.recordingCheckInHours()
         state.showInDock = Config.showInDock()
+        state.transcriptionRetryEnabled = canRetryTranscriptions
+        state.transcriptionRetryInFlight = transcriptionRetryInFlight
         settings.update(state)
         updateRecordingControls()
     }

@@ -53,7 +53,7 @@ open /Applications/Quill.app
 The existing `build-preview-app.sh` command now builds the optimized release
 configuration and signs `.build/Quill.app`. It refuses a missing or failed release
 build rather than using an existing debug executable. Version and build number
-come from `Sources/quill/Info.plist`; **About Quill…** in the feather menu displays
+come from `Sources/quill/Info.plist`; **About Quill…** in Settings displays
 them. The signed package marker records those values, the build configuration and
 the source executable hash. These are this derivative's versions, independent of
 upstream releases.
@@ -218,11 +218,17 @@ automatic recording. See [recording reminders](recording-visibility-safety.md#me
 
 ## Recording controls
 
-The menus, Settings and floating controls share the current recording state.
-When Quill is active, the macOS menu bar includes **Recording** for capture
-controls and **Meetings** for review, recordings, transcription retry, and
-recent warnings. **Quill** contains Settings, About, and Quit. The feather menu
-remains available while other apps are active.
+The feather menu shows recording and meeting actions while other apps are active.
+The checkmark beside **Record automatically** shows whether automatic recording
+is on. Its label also shows the capture mode selected in Settings. **Review
+meetings** opens the Processing Center and shows how many meetings need a folder.
+During capture, **Show recording controls** expands and focuses the floating
+panel. For a recording held locally, choose **Review saved recording…** instead.
+
+When Quill is active, the macOS **Recording** and **Meetings** menus also provide
+capture and library commands. Settings includes transcription recovery, warning
+history, and About Quill.
+
 **Include screen video** enables video; choosing a scope alone does not. Start
 changes to Cancel during startup and Stop after capture is confirmed. Capture
 choices lock during recording. Pause keeps one session and excludes paused time

@@ -353,11 +353,24 @@ public struct MeetingAutomation: Sendable {
         return .stop(recording: recording.id)
     }
 
-    /// A reminder is tied to one still-joined call, not whichever call happens
-    /// to be current when its button dispatches.
-    public mutating func skip(meeting: String, now: TimeInterval) -> Action? {
-        guard signals.values.contains(where: { $0.meeting == meeting && $0.state == .joined
-            && now - $0.timestamp <= freshness && $0.timestamp <= now + 5 }) else { return nil }
+    public func meetingToSkip(now: TimeInterval) -> String? {
+        if let recording, case .meeting(let meeting) = recording.owner {
+            return requestedStop == recording.id ? nil : meeting
+        }
+        let joined = Set(signals.values.filter { $0.state == .joined && now - $0.timestamp <= freshness
+            && $0.timestamp <= now + 5 }.map(\.meeting))
+        let eligible = joined.subtracting(skipped.subtracting(failedStarts))
+        return eligible.count == 1 ? eligible.first : nil
+    }
+
+    /// The menu needs an unambiguous target; a reminder already names its joined call.
+    public mutating func skip(meeting: String, now: TimeInterval, requireCurrentSelection: Bool = false) -> Action? {
+        if requireCurrentSelection {
+            guard meeting == meetingToSkip(now: now) else { return nil }
+        } else {
+            guard signals.values.contains(where: { $0.meeting == meeting && $0.state == .joined
+                && now - $0.timestamp <= freshness && $0.timestamp <= now + 5 }) else { return nil }
+        }
         skipped.insert(meeting)
         failedStarts.remove(meeting)
         guard let recording, recording.owner == .meeting(meeting), requestedStop != recording.id else { return nil }

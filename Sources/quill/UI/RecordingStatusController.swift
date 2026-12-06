@@ -122,7 +122,6 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
     var onProcess: ((String) -> Void)?
     var onOpenFolder: ((String) -> Void)?
     var onSettings: (() -> Void)?
-    var onWarningHistory: (() -> Void)?
 
     private let panel: RecordingControlPanel
     private let root = NSStackView()
@@ -199,6 +198,9 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
     func update(_ next: RecordingStatusSnapshot) {
         let old = snapshot
         snapshot = next
+        if (old.phase == .idle || old.phase == .review) && (next.phase == .starting || next.phase == .recording) {
+            compact = defaults.bool(forKey: compactKey)
+        }
         if (next.warningRevision != old.warningRevision && next.countdownSeconds != nil)
             || (next.phase == .attention && (old.phase != .attention || next.detail != old.detail))
             || (next.captureNeedsAttention && (!old.captureNeedsAttention || next.detail != old.detail))
@@ -212,7 +214,9 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         }
         if next.needsPersistentControl || manuallyShown {
             // Order without activation: another app keeps its keyboard focus.
-            if displayUpdates && (!panel.isVisible || !old.needsPersistentControl) { panel.orderFrontRegardless() }
+            if displayUpdates && (!panel.isVisible || (next.needsPersistentControl && !old.needsPersistentControl)) {
+                panel.orderFrontRegardless()
+            }
         } else if panel.isVisible {
             panel.orderOut(nil)
         }
@@ -220,12 +224,18 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
             || next.pendingReviews != old.pendingReviews) { updateDockBadge() }
     }
 
-    func show() {
+    func show(userInitiated: Bool = false) {
         manuallyShown = true
         compact = false
         render()
+        if userInitiated, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }),
+           panel.screen != screen {
+            positionAtTopRight(of: screen)
+        }
         constrainToVisibleScreen()
-        if displayUpdates { panel.orderFrontRegardless() }
+        guard displayUpdates else { return }
+        if userInitiated { panel.makeKeyAndOrderFront(nil) }
+        else { panel.orderFrontRegardless() }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -346,14 +356,6 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
         let settingsButton = RecordingActionButton(title: "Recording safeguards…")
         settingsButton.controlSize = .small
         settingsButton.onClick = { [weak self] in self?.onSettings?() }
-        let historyButton = RecordingActionButton(title: "Recent warnings…")
-        historyButton.controlSize = .small
-        historyButton.setAccessibilityIdentifier("quill-status-warning-history")
-        historyButton.onClick = { [weak self] in self?.onWarningHistory?() }
-        let history = NSStackView(views: [historyButton, spacer()])
-        history.orientation = .horizontal
-        history.alignment = .centerY
-        add(history, to: expanded)
         dismissButton.controlSize = .small
         dismissButton.onClick = { [weak self] in
             guard let self, !self.snapshot.needsPersistentControl else { return }
@@ -499,11 +501,16 @@ final class RecordingStatusController: NSObject, NSWindowDelegate {
            let x = saved["x"] as? Double, let top = saved["top"] as? Double,
            x.isFinite, top.isFinite {
             panel.setFrameOrigin(NSPoint(x: x, y: top - panel.frame.height))
-        } else if let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: visible.maxX - panel.frame.width - 20,
-                y: visible.maxY - panel.frame.height - 20))
+        } else if let screen = NSScreen.main ?? NSScreen.screens.first {
+            positionAtTopRight(of: screen)
         }
         constrainToVisibleScreen()
+    }
+
+    private func positionAtTopRight(of screen: NSScreen) {
+        let visible = screen.visibleFrame
+        panel.setFrameOrigin(NSPoint(x: visible.maxX - panel.frame.width - 20,
+            y: visible.maxY - panel.frame.height - 20))
     }
 
     private func savePosition() {

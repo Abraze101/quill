@@ -5,7 +5,7 @@ import AppKit
 struct MenuBarOptions {
     var recordAutomatically = false
     var includeScreenVideo = false
-    var canSkipMeeting = false
+    var meetingToSkip: String?
     var failedMeetingToRetry: String?
     var configurationEnabled = true
     var automationStatus: String?
@@ -28,12 +28,11 @@ final class MenuBarController {
     enum Layout { case statusItem, application }
     let menu: NSMenu
     private let statusItem: NSStatusItem?
-    private let stateLabel: NSMenuItem
+    private let showControls: NSMenuItem
     private let transcriptionLabel: NSMenuItem
     private let cancelTranscriptionItem: NSMenuItem
     private var currentTranscription: (session: String, reservation: UUID)?
     private var displayedTranscription: (session: String, reservation: UUID)?
-    private let processingItem: NSMenuItem
     private let toggleItem: NSMenuItem
     private let pauseItem: NSMenuItem
     private let discardItem: NSMenuItem
@@ -55,13 +54,15 @@ final class MenuBarController {
     private var renderedPaused = false
     private var renderedPauseEnabled = false
     private var renderedDiscardTarget: RecordingDiscardTarget?
+    private var renderedSkipMeeting: String?
+    private var renderedRetryMeeting: String?
 
     var onToggle: (() -> Void)?
     var onOpenFolder: (() -> Void)?
     var onQuit: (() -> Void)?
     var onAutomaticRecordingChange: ((Bool) -> Void)?
     var onIncludeScreenVideoChange: ((Bool) -> Void)?
-    var onSkipMeeting: (() -> Void)?
+    var onSkipMeeting: ((String) -> Void)?
     var onRetryMeeting: ((String) -> Void)?
     var onSettings: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
@@ -69,7 +70,6 @@ final class MenuBarController {
     var onRetryTranscriptions: (() -> Void)?
     var onCancelTranscription: ((String, UUID) -> Void)?
     var onShowControls: (() -> Void)?
-    var onWarningHistory: (() -> Void)?
     var onStopRecording: ((String, Int?) -> Void)?
     var onDiscardRecording: ((String, Int?) -> Void)?
     var confirmDiscard: (RecordingDiscardTarget) -> Bool = { $0.confirm() }
@@ -83,124 +83,89 @@ final class MenuBarController {
 
         menu.autoenablesItems = false
 
-        stateLabel = NSMenuItem(title: "idle", action: nil, keyEquivalent: "")
-        stateLabel.isEnabled = false
-        menu.addItem(stateLabel)
-
         transcriptionLabel = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         transcriptionLabel.isEnabled = false
         transcriptionLabel.isHidden = true
-        menu.addItem(transcriptionLabel)
 
         cancelTranscriptionItem = NSMenuItem(title: "Cancel transcription", action: #selector(cancelTranscriptionClicked), keyEquivalent: "")
         cancelTranscriptionItem.toolTip = "Stop processing this meeting and keep its local files."
         cancelTranscriptionItem.isHidden = true
         cancelTranscriptionItem.isEnabled = false
-        menu.addItem(cancelTranscriptionItem)
 
-        processingItem = NSMenuItem(title: "", action: #selector(reviewClicked), keyEquivalent: "")
-        processingItem.isHidden = true
-        menu.addItem(processingItem)
-
-        let showControls = NSMenuItem(title: "Show recording controls", action: #selector(showControlsClicked), keyEquivalent: "")
-        menu.addItem(showControls)
-        let warningHistory = NSMenuItem(title: "Recent warnings…", action: #selector(warningHistoryClicked), keyEquivalent: "")
-        menu.addItem(warningHistory)
-        menu.addItem(.separator())
+        showControls = NSMenuItem(title: "Show recording controls", action: #selector(showControlsClicked), keyEquivalent: "")
 
         automaticItem = NSMenuItem(
             title: "Record automatically", action: #selector(automaticClicked), keyEquivalent: ""
         )
-        automaticItem.toolTip = "Start recording after joining a supported meeting in Chrome."
-        menu.addItem(automaticItem)
+        automaticItem.toolTip = "Start recording when you join a supported meeting. Change screen video in Settings."
 
         screenVideoItem = NSMenuItem(
             title: "Include screen video", action: #selector(screenVideoClicked), keyEquivalent: ""
         )
         screenVideoItem.toolTip = "Choose the meeting window or display in Settings before recording."
-        menu.addItem(screenVideoItem)
-
-        menu.addItem(.separator())
 
         toggleItem = NSMenuItem(
             title: "Start recording",
             action: #selector(toggleClicked),
             keyEquivalent: "r"
         )
-        menu.addItem(toggleItem)
 
         pauseItem = NSMenuItem(title: "Pause recording", action: #selector(pauseClicked), keyEquivalent: "")
         pauseItem.isHidden = true
         pauseItem.isEnabled = false
-        menu.addItem(pauseItem)
 
         discardItem = NSMenuItem(title: "Discard recording…", action: #selector(discardClicked), keyEquivalent: "")
-        menu.addItem(discardItem)
 
         skipItem = NSMenuItem(
             title: "Skip this meeting", action: #selector(skipClicked), keyEquivalent: ""
         )
+        skipItem.isHidden = true
         skipItem.isEnabled = false
         skipItem.toolTip = "Skip automatic recording for this meeting until you leave."
-        menu.addItem(skipItem)
 
         retryItem = NSMenuItem(title: "Retry this meeting", action: #selector(retryClicked), keyEquivalent: "")
         retryItem.isHidden = true
         retryItem.isEnabled = false
         retryItem.toolTip = "After correcting Settings, retry the failed automatic recording. It will stop when you leave."
-        menu.addItem(retryItem)
-
-        menu.addItem(.separator())
 
         let openFolder = NSMenuItem(
             title: "Open recordings folder",
             action: #selector(openFolderClicked),
             keyEquivalent: "o"
         )
-        menu.addItem(openFolder)
 
         reviewItem = NSMenuItem(title: "Review meetings…", action: #selector(reviewClicked), keyEquivalent: "")
-        reviewItem.toolTip = "Choose company folders for completed meetings."
-        menu.addItem(reviewItem)
 
         transcriptionRetryItem = NSMenuItem(title: "Retry unfinished transcriptions…",
                                            action: #selector(retryTranscriptionsClicked), keyEquivalent: "")
         transcriptionRetryItem.toolTip = "Check for unfinished local transcripts and retry eligible recordings."
         transcriptionRetryItem.isEnabled = false
-        menu.addItem(transcriptionRetryItem)
 
         let settings = NSMenuItem(
             title: "Settings…", action: #selector(settingsClicked), keyEquivalent: ","
         )
-        menu.addItem(settings)
 
         let about = NSMenuItem(title: "About Quill…", action: #selector(aboutClicked), keyEquivalent: "")
-        menu.addItem(about)
         let updates = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesClicked), keyEquivalent: "")
-        menu.addItem(updates)
-
-        menu.addItem(.separator())
 
         let quit = NSMenuItem(
             title: "Quit Quill",
             action: #selector(quitClicked),
             keyEquivalent: "q"
         )
-        menu.addItem(quit)
 
-        for item in [processingItem, showControls, warningHistory, automaticItem, screenVideoItem, toggleItem, pauseItem, discardItem, skipItem, retryItem, openFolder, reviewItem, transcriptionRetryItem, cancelTranscriptionItem, settings, about, updates, quit] {
+        for item in [showControls, automaticItem, screenVideoItem, toggleItem, pauseItem, discardItem, skipItem, retryItem, openFolder, reviewItem, transcriptionRetryItem, cancelTranscriptionItem, settings, about, updates, quit] {
             item.target = self
         }
 
         if layout == .application {
             // Each presentation owns its items and captured recording identity.
             // Both receive the same callbacks and state from AppController.
-            menu.removeAllItems()
             let sections: [(String, [NSMenuItem])] = [
                 ("Quill", [about, updates, .separator(), settings, .separator(), quit]),
-                ("Recording", [toggleItem, pauseItem, discardItem, .separator(), automaticItem, screenVideoItem,
-                               skipItem, retryItem, .separator(), showControls]),
-                ("Meetings", [transcriptionLabel, cancelTranscriptionItem, reviewItem, openFolder, transcriptionRetryItem, .separator(), warningHistory])
+                ("Recording", [toggleItem, pauseItem, discardItem, showControls, skipItem, retryItem,
+                               .separator(), automaticItem, screenVideoItem]),
+                ("Meetings", [transcriptionLabel, cancelTranscriptionItem, reviewItem, openFolder, transcriptionRetryItem])
             ]
             for (title, items) in sections {
                 let section = NSMenu(title: title)
@@ -212,6 +177,11 @@ final class MenuBarController {
                 if title == "Recording" || title == "Meetings" { section.delegate = menuDelegate }
             }
         } else {
+            for item in [toggleItem, pauseItem, discardItem, showControls, skipItem, retryItem, automaticItem,
+                         .separator(), reviewItem, transcriptionLabel, cancelTranscriptionItem, openFolder,
+                         .separator(), settings, updates, .separator(), quit] {
+                menu.addItem(item)
+            }
             statusItem?.menu = menu
             menu.delegate = menuDelegate
         }
@@ -267,6 +237,8 @@ final class MenuBarController {
         renderedPauseEnabled = statusSnapshot?.canChangePause == true
         // The floating panel identifies the specific held review. Menu discard is for live capture.
         renderedDiscardTarget = statusSnapshot?.phase == .review ? nil : statusSnapshot?.discardTarget
+        renderedSkipMeeting = options.meetingToSkip
+        renderedRetryMeeting = options.failedMeetingToRetry
     }
 
     private func refresh() {
@@ -277,10 +249,15 @@ final class MenuBarController {
         let recordingState = sessionActive
             ? "\(paused ? "Paused" : "Recording") · \(statusSnapshot?.elapsed ?? elapsed ?? "0:00")"
             : (options.automationStatus ?? "Ready") + (options.includeScreenVideo ? " · audio + screen" : " · audio only")
-        stateLabel.title = options.stateOverride ?? recordingState
+        let captureStatus = options.stateOverride ?? recordingState
         toggleItem.title = options.recordingActionTitle ?? (sessionActive ? "Stop recording"
             : options.includeScreenVideo ? "Start audio + screen" : "Start audio recording")
         toggleItem.isEnabled = options.recordingActionEnabled ?? options.configurationEnabled
+        toggleItem.subtitle = options.stateOverride == toggleItem.title ? nil : options.stateOverride
+        let phase = statusSnapshot?.phase ?? .idle
+        showControls.isHidden = phase == .idle
+        showControls.isEnabled = !showControls.isHidden
+        showControls.title = phase == .review ? "Review saved recording…" : "Show recording controls"
         pauseItem.title = statusSnapshot?.phase == .pausing ? "Pausing recording…"
             : statusSnapshot?.phase == .resuming ? "Resuming recording…"
             : renderedPaused ? "Resume recording" : "Pause recording"
@@ -289,31 +266,33 @@ final class MenuBarController {
         discardItem.isHidden = renderedDiscardTarget == nil
         discardItem.isEnabled = renderedDiscardTarget != nil && renderedDiscardTarget == statusSnapshot?.discardTarget
         pauseItem.toolTip = renderedPaused ? "Continue the current recording." : "Pause all recording tracks."
+        automaticItem.title = options.includeScreenVideo ? "Record automatically · Audio + screen" : "Record automatically · Audio only"
         automaticItem.state = options.recordAutomatically ? .on : .off
         automaticItem.isEnabled = options.configurationEnabled
         screenVideoItem.state = options.includeScreenVideo ? .on : .off
-        screenVideoItem.isEnabled = options.configurationEnabled && !sessionActive
-        skipItem.isEnabled = options.configurationEnabled && options.canSkipMeeting
-        retryItem.isHidden = options.failedMeetingToRetry == nil
-        retryItem.isEnabled = options.configurationEnabled && !sessionActive && options.failedMeetingToRetry != nil
+        screenVideoItem.isEnabled = options.configurationEnabled && !captureIsOccupied
+        skipItem.isHidden = renderedSkipMeeting == nil
+        skipItem.isEnabled = options.configurationEnabled && renderedSkipMeeting != nil && renderedSkipMeeting == options.meetingToSkip
+        retryItem.isHidden = renderedRetryMeeting == nil
+        retryItem.isEnabled = options.configurationEnabled && !sessionActive && renderedRetryMeeting != nil
+            && renderedRetryMeeting == options.failedMeetingToRetry
         reviewItem.title = options.pendingReviews > 0
-            ? "Review meetings (\(options.pendingReviews))…" : "Review meetings…"
+            ? "Review meetings (\(options.pendingReviews) to file)…" : "Review meetings…"
         reviewItem.isEnabled = options.reviewAvailable
+        reviewItem.subtitle = options.processingNeedsAttention ? "Processing needs attention" : nil
+        let detail = [options.processingTitle, options.processingDetail].compactMap { $0 }.filter { !$0.isEmpty }
+        reviewItem.toolTip = detail.isEmpty ? "Open the Processing Center." : detail.joined(separator: "\n")
         transcriptionRetryItem.title = options.transcriptionRetryInFlight
             ? "Checking unfinished transcriptions…" : "Retry unfinished transcriptions…"
         transcriptionRetryItem.isEnabled = options.transcriptionRetryEnabled && !options.transcriptionRetryInFlight
-        processingItem.title = options.processingTitle.map { "\($0)…" } ?? ""
-        processingItem.toolTip = options.processingDetail
-        processingItem.isHidden = options.processingTitle == nil
-        processingItem.isEnabled = options.reviewAvailable
         let needsAttention = statusSnapshot?.needsAttention == true || options.processingNeedsAttention
         let busy = statusSnapshot?.phase == .starting || statusSnapshot?.phase == .stopping
         statusItem?.button?.title = changingPause ? " …" : paused ? (needsAttention ? " Paused !" : " Paused") : needsAttention ? (isRecording ? " REC !" : " !")
             : isRecording ? " REC" : busy ? " …" : ""
         statusItem?.button?.font = .systemFont(ofSize: 11, weight: .semibold)
         statusItem?.button?.contentTintColor = needsAttention || paused || changingPause ? .systemOrange : isRecording ? .systemRed : nil
-        statusItem?.button?.toolTip = "Quill — \(stateLabel.title)"
-        statusItem?.button?.setAccessibilityValue(stateLabel.title)
+        statusItem?.button?.toolTip = "Quill — \(captureStatus)"
+        statusItem?.button?.setAccessibilityValue(captureStatus)
     }
 
     /// Show transcription progress/failure as a second status line in the
@@ -361,8 +340,9 @@ final class MenuBarController {
         return image
     }
 
-    @objc private func showControlsClicked() { onShowControls?() }
+    @objc private func showControlsClicked() { if showControls.isEnabled { onShowControls?() } }
     @objc private func toggleClicked() {
+        guard toggleItem.isEnabled else { return }
         if renderedIsRecording {
             if let renderedStopID { onStopRecording?(renderedStopID, renderedStopRevision) }
         } else if !captureIsOccupied {
@@ -386,22 +366,21 @@ final class MenuBarController {
         onIncludeScreenVideoChange?(!options.includeScreenVideo)
     }
     @objc private func skipClicked() {
-        guard options.configurationEnabled, options.canSkipMeeting else { return }
-        onSkipMeeting?()
+        guard options.configurationEnabled, let meeting = renderedSkipMeeting, meeting == options.meetingToSkip else { return }
+        onSkipMeeting?(meeting)
     }
     @objc private func retryClicked() {
         guard options.configurationEnabled, !captureIsOccupied,
-              let meeting = options.failedMeetingToRetry else { return }
+              let meeting = renderedRetryMeeting, meeting == options.failedMeetingToRetry else { return }
         onRetryMeeting?(meeting)
     }
     @objc private func settingsClicked() { onSettings?() }
     @objc private func checkForUpdatesClicked() { onCheckForUpdates?() }
-    @objc private func warningHistoryClicked() { onWarningHistory?() }
     @objc private func aboutClicked() {
         NSApp.orderFrontStandardAboutPanel(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    @objc private func reviewClicked() { onReviewMeetings?() }
+    @objc private func reviewClicked() { if options.reviewAvailable { onReviewMeetings?() } }
     @objc private func retryTranscriptionsClicked() {
         guard options.transcriptionRetryEnabled, !options.transcriptionRetryInFlight else { return }
         onRetryTranscriptions?()

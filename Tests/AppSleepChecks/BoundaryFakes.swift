@@ -219,7 +219,7 @@ final class MenuBarController {
     var onQuit: (() -> Void)?
     var onAutomaticRecordingChange: ((Bool) -> Void)?
     var onIncludeScreenVideoChange: ((Bool) -> Void)?
-    var onSkipMeeting: (() -> Void)?
+    var onSkipMeeting: ((String) -> Void)?
     var onRetryMeeting: ((String) -> Void)?
     var onRetryTranscriptions: (() -> Void)?
     var onCancelTranscription: ((String, UUID) -> Void)?
@@ -227,7 +227,6 @@ final class MenuBarController {
     var onCheckForUpdates: (() -> Void)?
     var onReviewMeetings: (() -> Void)?
     var onShowControls: (() -> Void)?
-    var onWarningHistory: (() -> Void)?
     var onStopRecording: ((String, Int?) -> Void)?
     var onDiscardRecording: ((String, Int?) -> Void)?
     var onPauseRecording: ((String, Int, Bool) -> Void)?
@@ -270,6 +269,8 @@ final class SettingsWindowController {
     var onChooseDriveAccount: (() -> Void)?
     var onSetupNotes: (() -> Void)?
     var onReviewProcessing: (() -> Void)?
+    var onRetryTranscriptions: (() -> Void)?
+    var onWarningHistory: (() -> Void)?
     var onNotesChange: ((Bool) -> Void)?
     var onDriveDocumentsChange: ((Bool) -> Void)?
     var onDriveRecordingsChange: ((Bool) -> Void)?
@@ -303,11 +304,10 @@ final class RecordingStatusController {
     var onProcess: ((String) -> Void)?
     var onOpenFolder: ((String) -> Void)?
     var onSettings: (() -> Void)?
-    var onWarningHistory: (() -> Void)?
     var snapshot = RecordingStatusSnapshot()
     var shown = 0
     func update(_ snapshot: RecordingStatusSnapshot) { self.snapshot = snapshot }
-    func show() { shown += 1 }
+    func show(userInitiated: Bool = false) { shown += 1 }
 }
 
 @MainActor
@@ -431,14 +431,15 @@ final class MeetingAutomationController {
     var deliberatelySkipped: Set<String> { machine.suppression.skipped.subtracting(machine.suppression.failedStarts) }
     func hasFailedStart(meeting: String) -> Bool { machine.suppression.failedStarts.contains(meeting) }
     var failedMeetingToRetry: String? { machine.failedStartToRetry(now: now) }
-    var canSkipMeeting: Bool { !joined.isEmpty }
+    var meetingToSkip: String? { machine.meetingToSkip(now: now) }
     func joinedSignals() -> [MeetingSignal] { joined }
     func reminderSignals() -> [MeetingSignal] { reminderEvidence ?? joined }
     func signal(for meeting: String) -> MeetingSignal? { joined.first { $0.meeting == meeting } }
     func windowContinuity(meeting: String, source: String, windowID: Int) -> MeetingWindowContinuity.Decision { .keepRecording }
     func mayStart(meeting: String) -> Bool { Config.meetingAutomationEnabled() && !machine.skipped.contains(meeting) && signal(for: meeting) != nil }
     func startFailed(meeting: String, retryable: Bool = true) { machine.startFailed(meeting: meeting, retryable: retryable) }
-    func retryFailedStart(meeting: String) {
+    func retryFailedStart(meeting: String, requireCurrentSelection: Bool = false) {
+        if requireCurrentSelection, machine.failedStartToRetry(now: now) != meeting { return }
         machine.enabled = Config.meetingAutomationEnabled()
         if case .start(let id) = machine.retryFailedStart(meeting: meeting, now: now) { onStart?(id) }
     }
@@ -449,8 +450,9 @@ final class MeetingAutomationController {
     func skipCurrent() {
         if case .stop(let id) = machine.skipCurrent(now: now) { onStop?(id) }
     }
-    func skip(meeting: String) {
-        if case .stop(let id) = machine.skip(meeting: meeting, now: now) { onStop?(id) }
+    func skip(meeting: String, requireCurrentSelection: Bool = false) {
+        if case .stop(let id) = machine.skip(meeting: meeting, now: now,
+                                              requireCurrentSelection: requireCurrentSelection) { onStop?(id) }
     }
     /// Supply current call evidence without causing the fake polling boundary
     /// to auto-start. Reminder actions still use the actual ownership machine.

@@ -1,7 +1,6 @@
 # Retry unfinished transcription
 
-Choose **Retry unfinished transcriptions…** in the feather menu or Quill's
-application menu to retry without restarting. Local transcription must be on.
+Choose **Retry unfinished transcriptions…** in Quill Settings or the **Meetings** application menu to retry without restarting. Local transcription must be on.
 Quill reports how many recordings were newly queued; an empty result means no
 additional eligible recordings were found. Already running or queued recordings
 are excluded, and completed transcripts are never overwritten. The menu action

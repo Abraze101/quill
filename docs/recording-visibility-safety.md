@@ -16,7 +16,7 @@ preference. There is no reserved menu-bar slot. See [Apple's status-item documen
 
 ## Recent warnings
 
-Open **Recent warnings…** from the feather menu or expanded recording controls
+Open **Settings… → Diagnostics → Recent warnings…**
 to read native capture warnings, recording check-ins, missed-meeting reminders,
 and processing problems. Each entry shows when a warning appeared, changed, or
 stopped being shown. Ending a session is recorded separately; it is not evidence
