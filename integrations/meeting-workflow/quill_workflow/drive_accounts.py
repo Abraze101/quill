@@ -126,7 +126,13 @@ def list_accounts(config_path, *, transport_factory=None):
     selected = {stage.get("account_link_id") for stage in _configured_stages(config).values()
                 if isinstance(stage.get("account_link_id"), str)}
     selected_link_id = next(iter(selected)) if len(selected) == 1 else None
-    return {"accounts": accounts, "revision": revision, "selected_link_id": selected_link_id}
+    result = {"accounts": accounts, "revision": revision, "selected_link_id": selected_link_id}
+    if "drive_destinations" in config:
+        from .drive_destinations import project
+        plan = project(config)["route"]["drive_plan"]
+        result["destinations"] = {"labels": plan["labels"], "assignment": plan["assignment"],
+                                  "enabled": config["drive_destinations"]["enabled"]}
+    return result
 
 
 @contextmanager
@@ -162,6 +168,8 @@ def select_account(config_path, state, link_id, revision, *, expected_profile_id
     path, config, current_revision = _snapshot(config_path)
     if revision != current_revision:
         raise NeedsConfiguration("The workflow settings changed. Refresh the account list and try again.")
+    if "drive_destinations" in config and config.get("drive_account", {}).get("link_id") != link_id:
+        raise NeedsConfiguration("Both Drives are connected. Choose a destination in the meeting instead of switching the primary account.")
     stages = _configured_stages(config)
     roots = {stage.get("meetings_root_id") for stage in stages.values()
              if isinstance(stage.get("meetings_root_id"), str)}

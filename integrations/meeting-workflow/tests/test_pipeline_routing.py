@@ -1,10 +1,12 @@
 import http.client
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -77,6 +79,15 @@ class PipelineRoutingTests(unittest.TestCase):
         self.reviews.approve(job, "acme", review["revision"])
         self.queue.release(job, "route", self.config)
 
+    def test_confirmed_empty_transcript_does_not_retry_notes_or_start_a_connector(self):
+        atomic_json(self.session / "transcript.json", {"segments": []})
+        job = self.enqueue()
+        self.assertEqual(self.queue.run_ready(self.runner), 1)
+        self.assertEqual(self.states(job)["notes"], "held")
+        self.assertEqual(self.queue.run_ready(self.runner), 0)
+        self.assertFalse(self.queue.has_work())
+        self.assertEqual(self.calls, [])
+
     def test_legacy_jobs_keep_three_stages(self):
         legacy = {"recordings_root": str(self.session.parent)}
         job = self.queue.enqueue(self.session, legacy)
@@ -121,6 +132,59 @@ class PipelineRoutingTests(unittest.TestCase):
         self.assertEqual(self.states(job), {"archive": "held", "publish": "succeeded", "route": "succeeded", "notes": "succeeded"})
         self.assertTrue(self.reviews.get(job)["transcript_sha256"])
         self.assertEqual(self.queue.run_ready(self.runner), 0)
+
+    def test_saved_manual_choice_ends_a_running_suggestion_before_filing(self):
+        import subprocess
+        job = self.enqueue()
+        self.queue.run_ready(self.runner, stages=("notes",))
+        early = early_folder_choice(self.queue.state, job)
+        pipeline = ConnectorRunner(self.queue.state, ROOT / "skills/call-summary/SKILL.md")
+        with patch("quill_workflow.pipeline.subprocess.Popen") as launch, \
+                patch("quill_workflow.owned_process.stop_process_group") as cleanup:
+            def wait(timeout):
+                self.reviews.approve(job, "acme", early["revision"])
+                raise subprocess.TimeoutExpired("classifier", timeout)
+            launch.return_value.wait.side_effect = wait
+            self.queue.run_ready(pipeline, stages=("route",))
+            launch.return_value.wait.assert_called_once()
+            cleanup.assert_called_once()
+        self.assertEqual(self.reviews.get(job)["decision_source"], "user")
+        self.assertEqual(self.states(job)["route"], "succeeded")
+        self.assertEqual(self.queue.run_ready(self.runner), 2)
+
+    def test_saved_choice_wakes_filing_without_waiting_for_the_next_poll(self):
+        import workflow
+        config = self.root / "workflow.json"
+        atomic_json(config, self.config)
+        job = self.enqueue()
+        self.queue.run_ready(self.runner, stages=("notes",))
+        early = early_folder_choice(self.queue.state, job)
+        waiting, progress = threading.Event(), threading.Event()
+        real_wait = progress.wait
+
+        def wait_for_route(timeout):
+            # Force the choice to land after the Drive loop's first queue check.
+            waiting.set()
+            self.assertTrue(real_wait(3), "Filing had to wait for the poll timeout")
+            return True
+
+        def execute(runner, argv, cwd, timeout):
+            if argv[0] == "route":
+                self.assertTrue(waiting.wait(3))
+                reviews = RoutingReviews(runner.state)
+                try:
+                    reviews.approve(job, "acme", early["revision"])
+                finally:
+                    reviews.close()
+            self.execute(argv, cwd, timeout)
+
+        with patch.object(workflow, "Event", side_effect=[threading.Event(), progress]), \
+                patch.object(progress, "wait", side_effect=wait_for_route) as wake, \
+                patch.object(ConnectorRunner, "execute", new=execute):
+            workflow.process_work(self.queue, config, None, False)
+        wake.assert_called_once()
+        self.assertEqual(self.calls, ["notes", "route", "archive", "publish"])
+        self.assertEqual(set(self.states(job).values()), {"succeeded"})
 
     def test_manual_choice_wins_if_model_writes_a_suggestion_or_fails_mid_decision(self):
         job = self.enqueue()
@@ -183,6 +247,90 @@ class PipelineRoutingTests(unittest.TestCase):
         self.assertEqual(self.calls, ["notes", "route", "archive", "publish"])
         self.assertTrue(all(state == "succeeded" for state in self.states(job).values()))
         self.assertEqual(json.loads((self.queue.state / "status.json").read_text())["pending_reviews"], 0)
+
+    def test_failed_suggestion_waits_for_folder_even_with_automatic_filing(self):
+        self.config["route"]["review_required"] = False
+        job = self.enqueue()
+        early = early_folder_choice(self.queue.state, job)
+
+        def exit_after_output(argv, cwd, timeout):
+            self.execute(argv, cwd, timeout)
+            if argv[0] == "route":
+                raise WorkflowError("Connector exited with status 1")
+
+        self.runner.execute = exit_after_output
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "route"])
+        self.assertEqual(meetings(self.queue, job)[0]["state"], "waiting_for_company")
+        self.assertFalse(self.queue.has_work())
+        review, = self.reviews.pending()
+        self.assertIsNone(review["suggestion"])
+        self.assertIsNone(review["approved_route"])
+        self.assertEqual(review["suggestion_issue"], "unavailable")
+        self.assertEqual(review["companies"], early["companies"])
+        self.reviews.approve(job, "acme", early["revision"])
+        self.queue.release(job, "route", self.config)
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "route", "archive", "publish"])
+        self.assertEqual(self.reviews.get(job)["decision_source"], "user")
+        self.assertTrue(all(state == "succeeded" for state in self.states(job).values()))
+
+    def test_unverifiable_connector_results_offer_manual_choice(self):
+        base = self.session
+        self.config["route"].update(auto_file_explicit_companies=True, review_required=False)
+        cases = {"malformed-json": "invalid json", "invalid-schema": {"unexpected": "response"},
+                 "invalid-index": dict(self.suggestion, evidence=[10]),
+                 "unverified-quote": dict(self.suggestion, schema_version=2,
+                     explicit_basis={"kind": "ownership", "segment_index": 0, "quote": "An invented quote"})}
+        for name, value in cases.items():
+            with self.subTest(name=name):
+                self.session = Path(shutil.copytree(base, base.with_name(name)))
+                job = self.enqueue()
+                def invalid_output(argv, cwd, timeout):
+                    if argv[0] == "route":
+                        Path(argv[3]).write_text(value if isinstance(value, str) else json.dumps(value))
+                    else:
+                        self.execute(argv, cwd, timeout)
+                self.runner.execute = invalid_output
+                self.queue.run_ready(self.runner)
+                self.assertEqual(meetings(self.queue, job)[0]["state"], "waiting_for_company")
+                review = self.reviews.get(job)
+                self.assertIsNone(review["suggestion"])
+                self.assertIsNone(review["approved_route"])
+                if isinstance(value, dict):
+                    self.assertEqual(review["suggestion_issue"], "invalid_output")
+                self.assertEqual(self.states(job)["archive"], "pending")
+                self.assertEqual(self.states(job)["publish"], "pending")
+
+    def test_retry_of_preexisting_failed_route_can_open_manual_folder_review(self):
+        job = self.enqueue()
+        self.queue.run_ready(self.runner, stages=("notes",))
+        with self.queue.db:
+            self.queue.db.execute("UPDATE tasks SET status='failed',attempts=6,error='Connector exited with status 1' "
+                                  "WHERE job=? AND stage='route'", (job,))
+        self.assertEqual(self.queue.retry_failed(job, retry_revision(self.queue.tasks(job)), self.config), ["route"])
+        self.runner.execute = lambda argv, cwd, timeout: self.calls.append(argv[0])  # No suggestion file.
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "route"])
+        self.assertEqual(meetings(self.queue, job)[0]["state"], "waiting_for_company")
+        self.assertIsNone(self.reviews.get(job)["suggestion"])
+        self.reviews.skip(job, self.reviews.get(job)["revision"])
+        self.assertEqual(meetings(self.queue, job)[0]["detail"], "Kept local")
+
+    def test_failed_suggestion_cannot_create_a_review_for_changed_transcript(self):
+        job = self.enqueue()
+
+        def change_transcript(argv, cwd, timeout):
+            if argv[0] == "route":
+                atomic_json(Path(argv[1]), {"segments": [{"text": "Changed after notes were written."}]})
+                raise WorkflowError("Connector exited with status 1")
+            self.execute(argv, cwd, timeout)
+
+        self.runner.execute = change_transcript
+        self.queue.run_ready(self.runner)
+        self.assertIsNone(self.reviews.get(job))
+        self.assertEqual(meetings(self.queue, job)[0]["state"], "needs_attention")
+        self.assertIn("Transcript changed during routing", meetings(self.queue, job)[0]["detail"])
 
     def test_notes_dependency_blocks_routing_and_destinations(self):
         self.config["notes"]["enabled"] = False
@@ -362,6 +510,63 @@ class PipelineRoutingTests(unittest.TestCase):
         self.assertEqual(review["decision_source"], "automatic_explicit")
         self.assertTrue(all(state == "succeeded" for state in self.states(job).values()))
         self.assertEqual(set(self.states(job)), {"notes", "route", "archive", "publish"})
+
+    def test_spoken_shared_folder_request_waits_for_user_then_files_once(self):
+        self.companies[0].update(name="Acme / Sales", drive_reader_emails=["viewer@example.com"],
+            drive_folder_path=[{"name": "Acme", "drive_folder_id": "parent_folder_123"},
+                               {"name": "Sales", "drive_folder_id": "company_folder_123"}])
+        self.config["route"].update(review_required=False, auto_file_explicit_companies=True)
+        text = "Please file this meeting under Acme / Sales."
+        self.transcript["segments"][0].update(text=text, source="system")
+        atomic_json(self.session / "transcript.json", self.transcript)
+        self.suggestion.update(schema_version=2,
+            explicit_basis={"kind": "filing_request", "segment_index": 0, "quote": text})
+        job = self.enqueue()
+        self.queue.run_ready(self.runner)
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "route"])
+        self.assertEqual(self.reviews.get(job)["status"], "pending")
+        self.approve(job)
+        self.queue.run_ready(self.runner)
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "route", "archive", "publish"])
+        self.assertEqual(self.reviews.get(job)["decision_source"], "user")
+        self.assertTrue(all(state == "succeeded" for state in self.states(job).values()))
+
+    def test_partial_meeting_overrides_old_automatic_policy(self):
+        self.explicit_input()
+        self.config["route"].update(review_required=False, auto_file_explicit_companies=True)
+        atomic_json(self.session / "transcript.json", dict(self.transcript, transcription_failed_sources=["mic"]))
+        job = self.enqueue()
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes"])
+        self.assertEqual(self.reviews.get(job)["status"], "pending")
+        self.approve(job)
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes", "archive", "publish"])
+        self.assertEqual(self.reviews.get(job)["decision_source"], "user")
+
+    def test_skip_before_partial_transcript_stays_skipped(self):
+        atomic_json(self.session / "transcript.json", dict(self.transcript, transcription_failed_sources=["system"]))
+        job = self.enqueue()
+        early = early_folder_choice(self.queue.state, job)
+        self.reviews.skip(job, early["revision"])
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes"])
+        self.assertEqual(self.reviews.get(job)["status"], "skipped")
+        self.assertFalse(self.queue.has_work())
+
+    def test_notes_cannot_be_attached_to_different_transcript_after_provider_returns(self):
+        def execute(argv, cwd, timeout):
+            self.execute(argv, cwd, timeout)
+            atomic_json(self.queue.state / "recordings" / job / "transcript.json",
+                        dict(self.transcript, transcription_failed_sources=["mic"]))
+        self.runner.execute = execute
+        job = self.enqueue()
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.calls, ["notes"])
+        self.assertEqual(self.states(job)["notes"], "held")
+        self.assertFalse((self.queue.state / "results" / job / "notes-receipt.json").exists())
 
     def test_explicit_policy_is_frozen_and_never_added_to_a_released_old_job(self):
         self.explicit_input()

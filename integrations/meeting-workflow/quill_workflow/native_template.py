@@ -41,15 +41,18 @@ def _utf16(value):
     return len(value.encode("utf-16-le")) // 2
 
 
-def note_sections(notes):
+def note_sections(notes, transcript=None):
     """Pure presentation mapping; callers validate evidence before using it."""
-    actions = []
-    for item in notes.get("actions", []):
-        line = "[" + (item.get("owner") or "Unassigned") + "] " + item["text"]
-        if item.get("due"):
-            line += " Due: " + item["due"]
-        actions.append(line)
-    actions.extend("Next step: " + item["text"] for item in notes.get("next_steps", []))
+    from .commitments import line, rows
+    steps = rows(notes, transcript) if transcript is not None else []
+    actions = [line(row) for row in steps]
+    if not steps:
+        for item in notes.get("actions", []):
+            action = "[" + (item.get("owner") or "Unassigned") + "] " + item["text"]
+            if item.get("due"):
+                action += " Due: " + item["due"]
+            actions.append(action)
+        actions.extend("Next step: " + item["text"] for item in notes.get("next_steps", []))
     details = []
     for key, label in _DETAILS:
         for item in notes.get(key, []):
@@ -131,7 +134,7 @@ def build_payload(notes, transcript, metadata, route, timezone="UTC", *, partici
         "TITLE": heading,
         "PARTICIPANTS": ", ".join(person["name"] for person in participants) or "Not identified in the transcript",
         "ATTACHMENTS": "Full transcript below; audio saved locally.",
-        **with_summary_notice(note_sections(notes), transcript),
+        **with_summary_notice(note_sections(notes, transcript), transcript),
         "TRANSCRIPT": transcript_text,
     }
     replacements = {"{{QUILL_" + name + "}}": _text(value) for name, value in values.items()}

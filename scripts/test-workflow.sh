@@ -5,6 +5,7 @@ cd "$quill_root"
 sh scripts/test-workflow-policies.sh
 python3 -m unittest discover -s integrations/meeting-workflow/tests -v
 node --test integrations/meeting-workflow/browser/*.test.cjs
+node --test integrations/meeting-workflow/tests/library-player.test.mjs
 sh integrations/meeting-workflow/tests/test-screen-capture.sh
 sh integrations/meeting-workflow/tests/test-audio-lifecycle.sh
 sh integrations/meeting-workflow/tests/test-crash-audio.sh

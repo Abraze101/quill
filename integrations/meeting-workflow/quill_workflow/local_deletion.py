@@ -162,11 +162,13 @@ def _directory(path):
     return info
 
 
-def _tree(path, changing=False):
+def _tree(path, changing=False, *, strict=False):
     """Bind a bounded inventory to the review; never read media or follow links."""
     _directory(path)
     entries = []
-    for parent, directories, files in os.walk(path, followlinks=False):
+    def unreadable(error):
+        raise error
+    for parent, directories, files in os.walk(path, followlinks=False, onerror=unreadable if strict else None):
         for name in sorted(directories + files):
             child = Path(parent) / name
             try:
@@ -586,6 +588,11 @@ class LocalMeetingDeletion:
         if previous:
             return self._pending_removal(job, previous)
         try:
+            # A completed cloud meeting has no removable working copy. The
+            # speaker editor must distinguish this from an active removal.
+            from .cloud_review import archived
+            if archived(self.queue.state, job):
+                return None
             # The revision binds only the original capture. Prepare and confirm
             # perform the full duplicate-job, queued-copy and writer checks.
             snapshot = self._snapshot(job, include_related=False)

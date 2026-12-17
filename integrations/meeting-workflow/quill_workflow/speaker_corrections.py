@@ -30,7 +30,8 @@ def load_bundle(sources, job, transcript, notes=None):
 
 
 class SpeakerCorrections:
-    def __init__(self, state):
+    def __init__(self, state, config=None):
+        self.config = config
         self.state = Path(state).expanduser().absolute()
 
     def learned(self):
@@ -74,6 +75,17 @@ class SpeakerCorrections:
             sources.close()
 
     def options(self, job):
+        from .cloud_review import open_review, Unavailable
+        try:
+            with open_review(self.state, job, self.config) as cloud:
+                result = self._options(job)
+                if result and cloud:
+                    result["cloud_only"] = True
+                return result
+        except Unavailable:
+            return None
+
+    def _options(self, job):
         try:
             transcript, notes, bundle, revision = self._snapshot(job)
             from .review_library import _Sources, _display_microphone_owner, _display_names
@@ -132,6 +144,11 @@ class SpeakerCorrections:
 
     def _write(self, job, transcript, notes, bundle):
         from .pipeline import atomic_json, render_notes
+        from .cloud_review import selected
+        cloud = selected(self.state, job)
+        if cloud:
+            cloud.update({"results/speakers/corrections.json": bundle["corrections"]})
+            return
         rendered = attach(notes, transcript, bundle)
         outputs = [("transcript-reviewed.md", render_reviewed_transcript(transcript, rendered)),
                    ("notes-reviewed.md", render_notes(rendered, transcript) if notes else "")]
@@ -178,7 +195,8 @@ class SpeakerCorrections:
 
     def decision(self, action, job, revision, speaker_id, name="", email="", remember=False):
         from .local_deletion import job_lock
-        with job_lock(self.state, job):
+        from .cloud_review import open_review
+        with job_lock(self.state, job), open_review(self.state, job, self.config) as cloud:
             transcript, notes, bundle, current = self._snapshot(job)
             if revision != current:
                 raise ValueError("This speaker review changed; reload before saving")
@@ -207,14 +225,19 @@ class SpeakerCorrections:
     def save_review(self, job, bundle, revision):
         from .local_deletion import job_lock
         from .pipeline import atomic_json
-        with job_lock(self.state, job):
+        from .cloud_review import open_review
+        with job_lock(self.state, job), open_review(self.state, job, self.config) as cloud:
             transcript, notes, current, current_revision = self._snapshot(job)
             if revision != current_revision:
                 raise ValueError("This meeting changed during speaker review")
             validate_bundle(bundle, transcript)
             bundle = copy.deepcopy(bundle)
             bundle["corrections"] = current["corrections"]
-            directory = self._directory(job)
-            self._write(job, transcript, notes, bundle)
-            atomic_json(directory / "review.json", bundle)
+            if cloud:
+                cloud.update({"results/speakers/review.json": bundle,
+                              "results/speakers/corrections.json": bundle["corrections"]})
+            else:
+                directory = self._directory(job)
+                self._write(job, transcript, notes, bundle)
+                atomic_json(directory / "review.json", bundle)
         return self.options(job)

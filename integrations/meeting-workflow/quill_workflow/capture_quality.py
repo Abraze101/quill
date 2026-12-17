@@ -4,8 +4,62 @@ Device errors and caller-supplied warning prose never become export content.
 An absent field is the legacy contract, not proof of a complete recording.
 """
 
+import math
+
 NOTICE = "Some audio was interrupted or could not be captured. The transcript and notes may be incomplete."
+TRANSCRIPTION_NOTICES = {
+    "mic": "Quill could not transcribe the microphone track. The transcript and notes may be incomplete.",
+    "system": "Quill could not transcribe the system audio track. The transcript and notes may be incomplete.",
+}
 _SOURCES = ("mic", "system")
+BRIEF_SYSTEM_GAP_MS = 50
+
+
+def _seconds(value):
+    return type(value) in (int, float) and 0 <= value < 1e9
+
+
+def _consistent_track(track, *, system):
+    """Check the recorder's counters against the timeline, including inserted silence."""
+    if not isinstance(track, dict) or track.get("errors") != []:
+        return False
+    if any(type(track.get(k)) is not int or not 0 <= track[k] < 2 ** 53
+           for k in ("sample_rate", "captured_frames", "silence_frames")):
+        return False
+    # The system sink reports separate totals because it bounds the event lists.
+    for key, expected in (("error_count", 0), ("interruption_count", int(system))):
+        if (system or key in track) and (type(track.get(key)) is not int or track[key] != expected):
+            return False
+    return (track["sample_rate"] > 0 and track["captured_frames"] > 0
+            and _seconds(track.get("duration_seconds")) and _seconds(track.get("capture_start_offset_seconds"))
+            and math.isclose(track["duration_seconds"] * track["sample_rate"],
+                             track["captured_frames"] + track["silence_frames"], rel_tol=0, abs_tol=0.5))
+
+
+def brief_system_gap(transcript, metadata):
+    """Exempt a single short, padded system gap from the cleanup hold only."""
+    if (validated_quality(transcript) is None or unavailable_track(transcript) is not None
+            or transcript["capture_quality"]["affected_sources"] != ["system"]
+            or not isinstance(metadata, dict)):
+        return False
+    mic, system = metadata.get("mic_capture"), metadata.get("system_capture")
+    if not _consistent_track(mic, system=False) or not _consistent_track(system, system=True):
+        return False
+    if (mic.get("coverage_complete") is not True or mic["silence_frames"] or mic.get("interruptions") != []
+            or system.get("received_audio") is not True or system.get("coverage_complete") is not False
+            or not isinstance(system.get("interruptions"), list) or len(system["interruptions"]) != 1):
+        return False
+    gap = system["interruptions"][0]
+    if (not isinstance(gap, dict) or gap.get("reason") != "capture_gap"
+            or gap.get("silence_inserted") is not True):
+        return False
+    start, end = gap.get("start_seconds"), gap.get("end_seconds")
+    rate, frames = system["sample_rate"], system["silence_frames"]
+    offset = system["capture_start_offset_seconds"] - mic["capture_start_offset_seconds"]
+    return (_seconds(start) and _seconds(end) and start < end <= system["duration_seconds"]
+            and 0 <= offset + start and offset + end <= mic["duration_seconds"]
+            and 0 < frames * 1000 <= rate * BRIEF_SYSTEM_GAP_MS
+            and math.isclose((end - start) * rate, frames, rel_tol=0, abs_tol=0.001))
 
 
 def validated_quality(transcript):
@@ -25,18 +79,34 @@ def validated_quality(transcript):
     return {"status": "incomplete", "affected_sources": [source for source in _SOURCES if source in sources]}
 
 
+def unavailable_track(transcript):
+    """Transcription errors are distinct from capture gaps and speaker identification."""
+    if "transcription_failed_sources" not in transcript:
+        return None
+    sources = transcript["transcription_failed_sources"]
+    if not isinstance(sources, list) or len(sources) != 1 or sources[0] not in _SOURCES:
+        raise ValueError("Partial transcription needs exactly one missing source")
+    if "no_speech_detected" in transcript:
+        raise ValueError("A failed track cannot establish silence")
+    return sources[0]
+
+
 def notice(transcript):
-    return NOTICE if validated_quality(transcript) is not None else None
+    messages = [NOTICE] if validated_quality(transcript) is not None else []
+    source = unavailable_track(transcript)
+    if source:
+        messages.append(TRANSCRIPTION_NOTICES[source])
+    return " ".join(messages) or None
 
 
 def validate_note_notice(notes, transcript):
     """Keep the fixed notice outside model-authored findings and their evidence."""
-    if validated_quality(transcript) is None:
+    if not notice(transcript):
         return
 
     def contains(value):
         if isinstance(value, str):
-            return NOTICE in value
+            return NOTICE in value or any(warning in value for warning in TRANSCRIPTION_NOTICES.values())
         if isinstance(value, dict):
             return any(contains(item) for item in value.values())
         if isinstance(value, list):

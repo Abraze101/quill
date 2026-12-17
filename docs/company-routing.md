@@ -13,8 +13,14 @@ With the standard Quill workflow, a finished recording can enter the Processing
 Center while local transcription is running. Choose its destination then, while
 notes are being written, or after the notes are ready. Open **Choose folder**,
 hover over or expand a parent folder to see its children, select the destination,
-and click **Use this folder**. A saved choice takes precedence over a later
-suggestion. Existing decisions and filing receipts keep their original destinations.
+and click **Use this folder**. Saving a choice stops an unfinished suggestion.
+Quill checks the transcript and folder list before using that choice.
+
+If a track failed, the review names the missing side and shows any earlier
+folder choice as a reminder. Read the available transcript, select a folder
+and choose **File with partial transcript** to continue. This applies even
+when automatic filing is enabled. A decision to stop filing stays in effect.
+Quill keeps the Mac audio for recovery after filing a partial transcript.
 
 When direct recording uploads are enabled for the combined notes-and-transcript
 format, Quill starts the large media transfers independently of transcription,
@@ -127,6 +133,12 @@ choices for a new review.
 
 ## Filing policy and review
 
+Quill asks you to choose any folder with named viewers. This also applies
+to older setups with automatic filing enabled. A spoken request can suggest
+a shared folder. Select it in **Review meetings** to confirm the choice.
+The update preserves your existing decisions, including choices you made
+during processing.
+
 To file clear company meetings automatically, set `auto_file_explicit_companies: true` and keep `review_required: true`. New Codex suggestions include a verbatim transcript segment identifying ownership or an explicit filing request. The worker requires high confidence, one allowed company, an exact full-segment quote, and affirmative wording such as “This meeting is for Example company” or “Please file this meeting under Example company.” Configured aliases resolve only to their existing category. The model never chooses a Drive folder ID.
 
 Each company can have an optional `aliases` list for spelling variants found in
@@ -141,7 +153,7 @@ in review.
 
 The worker checks the surrounding segments and competing ownership statements. Negations, hypothetical or quoted speech, customer/vendor references, model-directed instructions, ambiguous names, and unsupported phrasing stay in review. General also stays in review. A high-confidence contextual guess alone cannot bypass review in this mode. The saved decision retains the exact supporting quote and marks its source as `automatic_explicit`. This policy is intentionally conservative: a clear meeting may still need a folder choice when its transcript lacks a supported direct statement.
 
-The setting is frozen when a meeting enters the queue. Enabling it affects future jobs; it does not release existing reviews, reclassify older meetings, or change a previous choice. Schema-version-1 suggestions remain valid for review. The older `review_required: false` broad high-confidence policy remains compatible when explicit-company mode is off; enabling explicit-company mode always applies the stricter evidence check. Attendee sharing still requires a separate approval.
+The setting is frozen when a meeting enters the queue. Enabling it affects future jobs. Existing reviews and prior choices stay in place. Schema-version-1 suggestions remain valid for review. With explicit-company mode off, the older `review_required: false` policy still allows high-confidence suggestions to file automatically to private folders. With explicit-company mode on, Quill also checks the quoted evidence. Both modes require a choice for folders with configured viewers. Attendee sharing still requires a separate approval.
 
 An optional entry with `id: "general"` and `name: "General"` supports personal, learning, networking and broader planning meetings that do not belong to one company. Give it its own Drive folder ID and a description of that scope. Codex requires transcript evidence for the broader purpose. It must still abstain when context is missing or ownership is unclear; General is not an automatic fallback. A company that clearly owns the work takes precedence. General uses the same meeting subfolders, notes/transcript document, recording archive and approval flow as the company folders.
 
@@ -165,6 +177,8 @@ Add the optional menu command to Quill's `config.json`:
 ```
 
 The worker uses `~/.local/state/quill/workflow` by default. Custom state/config paths must also be passed to the review command. Quill can read alternate locations through `completion_status_file` and `workflow_config_file`. `status.json` includes `pending_reviews`; it contains counts rather than meeting text.
+
+If the folder suggestion fails, the meeting appears in **Review meetings** for a manual choice. Select its destination or choose **Keep local**. Quill reuses the completed notes and any prepared recording upload when filing resumes.
 
 **Review meetings…** opens a temporary local browser page. Select a meeting from the list to read its formatted notes in the center and see its current status and available actions in the right pane. Folder reviews offer the suggested folder, **Use this folder**, and **Keep local**. The same screen includes processing retries and a separate [notes-only sharing review](notes-sharing.md) for completed native Google Docs.
 

@@ -273,18 +273,31 @@ def render_document(notes, transcript, metadata, route, timezone_name="UTC", not
     if capture_notice:
         doc.paragraph(capture_notice)
 
+    from .commitments import rows, source_label
+    steps = rows(notes, transcript)
+    commitments = [row for row in steps if row["kind"] == "commitment"]
+    proposals = [row for row in steps if row["kind"] == "suggestion"]
+
     def section(key, heading):
         items = notes.get(key, [])
         if items:
-            doc.paragraph(heading, "Heading1")
-            for item in items:
-                doc.paragraph(item["text"], keep_next=notes_layout == "sources")
+            suggested = key == "next_steps" and proposals
+            doc.paragraph("Suggestions" if suggested else heading, "Heading1")
+            for index, item in enumerate(items):
+                text = item["text"]
+                if suggested:
+                    text = proposals[index]["text"] + "\n" + source_label(proposals[index])
+                doc.paragraph(text, keep_next=notes_layout == "sources")
                 if notes_layout == "sources":
                     doc.evidence(item["evidence"], segments)
 
     section("summary", "Summary")
     if notes.get("actions"):
-        doc.actions(notes["actions"], segments, notes_layout)
+        actions = notes["actions"]
+        if commitments:
+            actions = [dict(action, text=row["text"] + "\n" + source_label(row), owner=row["owner"])
+                       for action, row in zip(actions, commitments)]
+        doc.actions(actions, segments, notes_layout)
     for key, heading in (("decisions", "Decisions"), ("topics", "Discussion points"),
                          ("customer_priorities", "Customer priorities"),
                          ("objections", "Concerns and objections"),

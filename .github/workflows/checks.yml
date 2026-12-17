@@ -52,6 +52,10 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 2
         run: node --test integrations/meeting-workflow/browser/*.test.cjs
+      - name: Test Library player
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: node --test integrations/meeting-workflow/tests/library-player.test.mjs
       - name: Check screen capture
         if: ${{ !cancelled() }}
         timeout-minutes: 4

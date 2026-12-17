@@ -1,4 +1,5 @@
 """Temporary localhost UI for company-folder and exact notes-sharing decisions."""
+from contextlib import ExitStack
 from datetime import datetime
 import hashlib
 import html
@@ -10,6 +11,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 from zoneinfo import ZoneInfo
@@ -17,6 +19,7 @@ from zoneinfo import ZoneInfo
 from .routing import RoutingError, RoutingReviews, StaleReviewError
 from .review_ui import document, folder_list, notes_html, workspace, meeting_url
 from .review_library import early_folder_choice, meeting_index, meeting_detail
+from .capture_quality import TRANSCRIPTION_NOTICES
 
 DELETION_ACTIONS = {"delete_prepare", "delete_confirm"}
 MAX_FORM_BYTES = 8192
@@ -136,20 +139,30 @@ def _speaker_panel(server, job):
         body += '</section>'
     unidentified = item.get("unassigned_segments")
     if type(unidentified) is int and unidentified > 0:
-        body += '<p class="muted">' + str(unidentified) + ' speech segments have no separate voice label and cannot be assigned as one person.</p>'
+        line = ("One speech segment has no separate voice label." if unidentified == 1 else
+                str(unidentified) + " speech segments have no separate voice label and cannot be assigned as one person.")
+        body += '<p class="muted">' + line + '</p>'
     notes_status = item.get("notes_status")
     notes_label = {"pending": "Updating local notes…", "running": "Updating local notes…",
                    "succeeded": "Local notes updated", "failed": "Notes need refreshing",
                    "stale": "Notes need refreshing"}.get(notes_status)
+    cloud = item.get("cloud_only")
     if notes_label:
-        body += '<section class="speaker-notes-status" aria-label="Local notes"><p role="status">' + notes_label + '</p>'
+        label = "Private notes" if cloud else "Local notes"
+        if cloud:
+            notes_label = notes_label.replace("local notes", "private notes").replace("Local notes", "Private notes")
+        body += '<section class="speaker-notes-status" aria-label="' + label + '"><p role="status">' + notes_label + '</p>'
         if notes_status in ("failed", "stale"):
             if isinstance(item.get("notes_error"), str) and item["notes_error"]:
                 body += '<p class="notes-caption">' + _escape(item["notes_error"][:280]) + '</p>'
             if item["speakers"]:
                 body += _speaker_identity_form(server, item, item["speakers"][0])
-                body += '<button name="action" value="speaker_refresh_notes">Retry local notes</button></form>'
+                retry = "Retry private notes" if cloud else "Retry local notes"
+                body += '<button name="action" value="speaker_refresh_notes">' + retry + '</button></form>'
         body += '</section>'
+    if cloud:
+        return body + ('<p class="notes-caption">Corrections are saved privately in Drive. '
+                       'The filed document stays unchanged. Sharing still needs your approval.</p></div>')
     return body + ('<p class="notes-caption">Corrections update your reviewed local transcript and notes. Existing Drive documents stay unchanged. '
                    'Sharing still needs your approval.</p></div>')
 
@@ -427,25 +440,55 @@ def _identity_form(server, record):
     return body
 
 
-def _folder_body(server, record):
+def _folder_body(server, record, groups=None):
     body = ''
     suggestion = record.get("suggestion")
-    if suggestion:
+    partial = record.get("untranscribed_source")
+    if partial:
+        if partial not in ("mic", "system"):
+            return '<p role="alert">Check the partial transcript before filing. Reopen the meeting to try again.</p>'
+        body = '<p role="alert">' + _escape(TRANSCRIPTION_NOTICES[partial]) + '</p>'
+        previous = next((c["name"] for c in record["companies"] if c["id"] == record.get("early_company_id")), None)
+        if previous:
+            body += '<p>Your earlier choice was ' + _escape(previous) + '. Confirm the folder after reviewing the transcript.</p>'
+    elif suggestion:
         suggested = next((company["name"] for company in record["companies"]
                           if company["id"] == suggestion["company_id"]), "Needs your choice")
         body = '<div class="suggestion"><p class="suggestion-title"><strong>Suggested folder:</strong> ' + _escape(suggested) + '</p>'
         body += '<p>' + _escape(suggestion["reason"]) + '</p></div>'
         if suggestion["ambiguous"]:
             body += '<p class="muted">The destination is unclear. Review the notes and choose a folder.</p>'
+    elif record.get("status") == "pending":
+        reason = ("Quill could not verify the suggested folder." if record.get("suggestion_issue") == "invalid_output"
+                  else "The automatic folder suggestion was unavailable.")
+        body += '<p class="muted">' + reason + ' Choose where to file this meeting.</p>'
     body += _identity_form(server, record)
     def radio(company, label):
         return ('<label class="folder-choice"><input type="radio" required name="company_id" value="'
                 + _escape(company["id"]) + '"><span>' + label + '</span></label>')
-    body += '<fieldset class="folder-picker"><legend>Meeting folder</legend>' + folder_list(record["companies"], radio) + '</fieldset>'
-    body += '<div><button name="action" value="approve">Use this folder</button>'
-    body += '<button name="action" value="skip" formnovalidate>Keep local</button></div></form>'
-    body += '<p class="muted">Keep local saves this meeting on your Mac without filing it in Drive.</p>'
-    return '<details><summary>Choose folder</summary>' + body + '</details>'
+    choices = record["companies"]
+    if groups:
+        if sorted(c["id"] for c in choices) != sorted(i for g in groups for i in g["ids"]):
+            return '<p>Folder choices changed. Reopen this meeting to review them.</p>'
+        for group in groups:
+            items = [c for c in choices if c["id"] in group["ids"]]
+            body += '<fieldset class="folder-picker"><legend>' + _escape(group["name"]) + ' Drive</legend>'
+            body += folder_list(items, radio) + '</fieldset>'
+        body += ('<p class="muted">Choosing ' + _escape(groups[1]["name"])
+                 + ' makes a separate copy. The private original stays in '
+                 + _escape(groups[0]["name"]) + ' Processing.</p>')
+    else:
+        body += '<fieldset class="folder-picker"><legend>Meeting folder</legend>' + folder_list(choices, radio) + '</fieldset>'
+    label = "File with partial transcript" if partial else "Use this folder"
+    body += '<div><button name="action" value="approve">' + label + '</button>'
+    if groups:
+        body += '<button name="action" value="skip" formnovalidate>Stop filing</button></div></form>'
+        body += '<p class="muted">Stopping leaves any files already uploaded in Processing.</p>'
+    else:
+        body += '<button name="action" value="skip" formnovalidate>Keep local</button></div></form>'
+        body += '<p class="muted">Keep local saves this meeting on your Mac without filing it in Drive.</p>'
+    disclosure = '<details open>' if getattr(server, "library_url", None) else '<details>'
+    return disclosure + '<summary>Choose folder</summary>' + body + '</details>'
 
 
 def _deletion_controls(server, item):
@@ -554,19 +597,28 @@ def _listed_meeting(saved):
             or any(item.get("status") in ("confirmed", "recorded") for item in saved.get("storage", {}).values()))
 
 
-def _review_entries(server, selected=None, options=None):
+def _review_entries(server, selected=None, options=None, *, notes_tab=True, opened_files=None, index=None):
     if options is None:
         options = server.action_summaries() if server.action_summaries else _live_options(server)
     routing = options["routing"]
     sources = _meeting_sources(options)
-    library = meeting_index(server.review_state)
+    config = getattr(server, "cloud_config", None)
+    view = {"config": config} if config else {}
+    library = meeting_index(server.review_state, **view) if index is None else index
     for job, saved in library.items():
         if _listed_meeting(saved):
             sources.setdefault(job, {"processing": []})
 
     chosen = next((job for job in sources if _selection(job) == selected), None)
     selected_detail = None
-    if isinstance(chosen, str):
+    if isinstance(chosen, str) and opened_files is not None and library.get(chosen, {}).get("cloud_only"):
+        from .cloud_review import open_review, Unavailable
+        try:
+            opened_files.enter_context(open_review(server.review_state, chosen, getattr(server, "cloud_config", None)))
+        except Unavailable as error:
+            selected_detail = dict(library[chosen], cloud_error=str(error), notes_text=None)
+            sources[chosen] = {"processing": []}
+    if isinstance(chosen, str) and selected_detail is None:
         if server.action_summaries:
             current = _live_options(server, chosen)
             live_source = _meeting_sources(current).get(chosen)
@@ -576,7 +628,8 @@ def _review_entries(server, selected=None, options=None):
             else:
                 sources.pop(chosen)
         if chosen in sources:
-            selected_detail = meeting_detail(server.review_state, chosen)
+            selected_detail = (meeting_detail(server.review_state, chosen, private=True, **view)
+                               if notes_tab and server.private_review else meeting_detail(server.review_state, chosen, **view))
             if not routing.get(chosen):
                 early = early_folder_choice(server.review_state, chosen)
                 if early:
@@ -590,6 +643,8 @@ def _review_entries(server, selected=None, options=None):
         deletion = source.get("deletion")
         cancellation = source.get("cancellation") or {}
         opened = job == chosen
+        saved = (selected_detail if opened and selected_detail is not None else library.get(job)) or {}
+        groups = saved.get("drive_choices") or library.get(job, {}).get("drive_choices")
         notes = _detail_notes(server.review_state, job, selected_detail) if opened else None
         if opened and notes is None and sharing:
             notes = sharing.get("preview")
@@ -668,14 +723,18 @@ def _review_entries(server, selected=None, options=None):
             # Unknown and failed processing never becomes a generic Resume.
             # A retry button is shown only when the processing adapter permits it.
             if opened and not active and process.get("retryable") and server.on_retry:
+                label = "Retry cloud check" if process.get("stage") == "cloud" else "Retry this meeting"
                 entry["body"] = (_identity_form(server, process) +
-                                 '<button name="action" value="retry">Retry this meeting</button></form>')
+                                 '<button name="action" value="retry">' + label + '</button></form>')
         elif cancellation.get("state") == "available" and cancellation.get("phase") == "transcription":
             entry.update(status="Transcription pending", detail="Local transcription has not finished.", priority=3)
         elif pending:
             entry.update(status="Choose a folder", detail="Your notes are ready. Choose where to file this meeting.",
                          tone="amber", priority=1, attention=True,
                          body="")
+            if pending.get("untranscribed_source") in ("mic", "system"):
+                entry.update(status="Partial transcript", detail=TRANSCRIPTION_NOTICES[pending["untranscribed_source"]],
+                             tone="red", priority=0)
         elif source.get("resume"):
             approved, stages = source["resume"]
             entry.update(status="Ready to resume", detail="Your folder choice is saved. Some work is still on hold.",
@@ -696,14 +755,17 @@ def _review_entries(server, selected=None, options=None):
             }.get(sharing["status"], ("Check sharing", "The sharing result needs review.", "red", 0, True))
             entry.update(status=status, detail=detail, tone=tone, priority=priority, attention=attention)
         elif record and record["status"] == "skipped":
-            entry.update(status="Kept on this Mac", detail="You chose to keep this meeting local without filing it in Drive.")
+            if groups:
+                entry.update(status="Filing stopped", detail="Files already uploaded remain in Processing.")
+            else:
+                entry.update(status="Kept on this Mac", detail="You chose to keep this meeting local without filing it in Drive.")
 
         # Folder allocation is independent of the current processing badge and
         # retry controls. It is available as soon as this recording is queued.
         if (opened and not deletion_pending and not cancelled
                 and all(item.get("state") == "needs_attention" for item in errors)
                 and record and record["status"] in ("pending", "unassigned")):
-            entry["body"] += _folder_body(server, record)
+            entry["body"] += _folder_body(server, record, groups)
 
         if opened and not deletion_pending and not cancelled and cancellation.get("state") == "available" and server.on_cancel_processing:
             entry["cancel_controls"] = _cancel_controls(server, cancellation)
@@ -714,9 +776,15 @@ def _review_entries(server, selected=None, options=None):
             entry["attention"] = True
             if process or pending or source.get("resume"):
                 entry["metadata"].append("Sharing also needs review.")
-        saved = (selected_detail if opened and selected_detail is not None else library.get(job)) or {}
+        if (opened and notes_tab and server.private_review and saved.get("coaching_source")
+                and notes and not deletion_pending and not cancelled):
+            entry["private_review"] = server.private_review.form(job, saved, server.review_path)
         if saved.get("title"):
             entry["title"] = saved["title"]
+        elif opened and not saved.get("cloud_error") and library.get(job, {}).get("title"):
+            # A selected transcript may have generic notes but an explicit
+            # local rename. Preserve its identity when moving between views.
+            entry["title"] = library[job]["title"]
         for key in ("display_date", "recorded_at", "participants", "storage_status", "storage",
                     "transcript_text", "local_folder", "recording_files"):
             if saved.get(key) is not None:
@@ -724,6 +792,43 @@ def _review_entries(server, selected=None, options=None):
         if saved.get("company_id") and saved.get("folder_name"):
             entry.update(folder_id=saved["company_id"], folder_name=saved["folder_name"])
         metadata = []
+        if groups:
+            chosen_id = entry.get("folder_id")
+            destination = next((g["name"] for g in groups if chosen_id in g["ids"]), None)
+            if destination:
+                metadata.append(destination + " Drive")
+            if opened and not deletion_pending:
+                identity = saved.get("processing_folder_id")
+                work = groups[0]["name"]
+                work_selected = destination == work
+                if identity and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", identity):
+                    label = "Open " + work + (" meeting folder" if work_selected else " Processing copy")
+                    entry["drive_link"] = ('<a target="_blank" rel="noopener noreferrer" href="'
+                                           'https://drive.google.com/drive/folders/' + identity + '">'
+                                           + _escape(label) + '</a>')
+                    if (not cancelled and not work_selected and destination and server.cleanup
+                            and saved.get("storage_status") == "saved_in_drive"):
+                        entry.update(server.cleanup.controls(job, saved, entry["title"], work, destination))
+                elif (not saved.get("prepare_after_choice") and not destination and not cancelled
+                      and (not record or record.get("status") != "skipped")):
+                    entry["drive_link"] = _escape("Private upload destination · " + work + " Processing")
+        copy = saved.get("archive_copy")
+        if copy and not groups:
+            entry["archived_filing"] = True
+            metadata.append(copy["label"] + " Drive archive")
+            if opened and not deletion_pending:
+                folder = saved.get("meeting_folder_id")
+                document = copy.get("document_id")
+                if isinstance(folder, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", folder):
+                    entry["drive_link"] = ('<a target="_blank" rel="noopener noreferrer" href="'
+                                           'https://drive.google.com/drive/folders/' + folder + '">Open '
+                                           + _escape(copy["label"]) + ' folder</a>')
+                    if isinstance(document, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", document):
+                        entry["drive_link"] += (' · <a target="_blank" rel="noopener noreferrer" href="'
+                                                'https://docs.google.com/document/d/' + document +
+                                                '/edit">Open notes in Drive</a>')
+                    if copy["missing_files"]:
+                        metadata.append("Some original files were unavailable when the archive was copied.")
         if saved.get("participants"):
             names = ", ".join(saved["participants"])
             metadata.append("Seen in call · " + names if saved.get("participants_source") == "visible_in_call" else names)
@@ -741,20 +846,43 @@ def _review_entries(server, selected=None, options=None):
                 entry.update(status="Partial Drive filing recorded")
             elif saved.get("storage_status") == "not_requested":
                 entry.update(status="Kept on this Mac", detail="Drive filing was not requested for this meeting.")
+        if saved.get("cloud_only"):
+            entry.update(cloud_only=True, local_folder=None, recording_files=[], deletion_body="", cancel_controls="")
+            if entry["status"] in ("On this Mac", "Notes ready", "Drive filing recorded", "Saved in Drive"):
+                entry.update(status="Saved in Drive", detail="Open this meeting online to review its notes and transcript.")
+            if saved.get("cloud_error"):
+                entry.update(status="Drive unavailable", detail=saved["cloud_error"], cloud_error=True,
+                             tone="amber", attention=True, sharing_body="", body="")
+            if opened:
+                folder = saved.get("meeting_folder_id")
+                if isinstance(folder, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", folder):
+                    link = ('<a target="_blank" rel="noopener noreferrer" href="'
+                            'https://drive.google.com/drive/folders/' + folder + '">Open filed meeting</a>')
+                    if 'folders/' + folder + '"' not in entry.get("drive_link", ""):
+                        entry["drive_link"] = link + (" · " + entry["drive_link"] if entry.get("drive_link") else "")
+                    message = ("Check Mac Trash for your recovery copy." if saved.get("check_trash") or
+                               saved.get("cloud_error") else "The recovery copy went to Mac Trash.")
+                    name = saved.get("recovery_name")
+                    if isinstance(name, str) and re.fullmatch(r"Quill meeting [0-9 .-]+ - [a-f0-9]{24}", name):
+                        message += " Look for “" + name + "”."
+                    entry["recording_body"] = ('<p class="muted">Recording files are in Drive. '
+                                               + _escape(message) + '</p>')
         entries.append(entry)
     return sorted(entries, key=lambda entry: entry["priority"])
 
 
 def _reviews_page(server, notice=None, selected=None, **navigation):
     options = server.action_summaries() if server.action_summaries else _live_options(server)
-    entries = _review_entries(server, selected, options)
-    for entry in entries:
-        if server.speaker_options and server.on_speaker:
-            entry["speakers_available"] = True
-            if entry["selection"] == selected and navigation.get("tab") == "speakers":
-                entry["speaker_body"] = _speaker_panel(server, entry["job"])
+    with ExitStack() as opened_files:
+        entries = _review_entries(server, selected, options, notes_tab=navigation.get("tab", "notes") == "notes",
+                                  opened_files=opened_files)
+        for entry in entries:
+            if server.speaker_options and server.on_speaker and not entry.get("cloud_error"):
+                entry["speakers_available"] = True
+                if entry["selection"] == selected and navigation.get("tab") == "speakers":
+                    entry["speaker_body"] = _speaker_panel(server, entry["job"])
     return workspace(entries, server.review_path, notice, bool(server.sharing_options), getattr(server, "preview_mode", False), selected,
-                     companies=options.get("folder_catalog"), **navigation)
+                     companies=options.get("folder_catalog"), library=bool(getattr(server, "library_url", None)), **navigation)
 
 
 class _ReviewHandler(BaseHTTPRequestHandler):
@@ -797,6 +925,37 @@ class _ReviewHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._trusted_request():
             return
+        if self.path == self.server.review_path and getattr(self.server, "library_url", None):
+            self._send(302, "", location=self.server.library_url)
+            return
+        private = self.server.private_review
+        if private and self.path.startswith(self.server.review_path + "coach/"):
+            ticket = self.path[len(self.server.review_path + "coach/"):]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{32}", ticket):
+                self._error(404, "Review page not found.")
+                return
+            from .private_review import page
+            from .pipeline import WorkflowError
+            try:
+                job, answer = private.take(ticket)
+            except KeyError:
+                self._error(410, "This private review has expired or the meeting changed. Reopen the notes.")
+            except WorkflowError:
+                self._error(503, "Private coaching is unavailable. Your notes and filing are unchanged.")
+            else:
+                self._send(200, page(_selected_path(self.server, job), answer))
+            return
+        cleanup = self.server.cleanup
+        prefix = self.server.review_path + "clear-processing/"
+        if cleanup and self.path.startswith(prefix):
+            ticket = self.path[len(prefix):]
+            try:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{32}", ticket):
+                    raise KeyError
+                self._send(*cleanup.status(ticket, lambda job: _selected_path(self.server, job)))
+            except KeyError:
+                self._error(410, "This cleanup view expired. Reopen the meeting.")
+            return
         request = urlsplit(self.path)
         try:
             query = (parse_qs(request.query, keep_blank_values=True, strict_parsing=True,
@@ -831,7 +990,9 @@ class _ReviewHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._trusted_request(post=True):
             return
-        if self.path != self.server.review_path + "decision":
+        private = self.server.private_review if self.path == self.server.review_path + "coach" else None
+        cleanup = self.server.cleanup if self.path == self.server.review_path + "clear-processing" else None
+        if not private and not cleanup and self.path != self.server.review_path + "decision":
             self._error(404, "Review action not found.")
             return
         lengths = self.headers.get_all("Content-Length", [])
@@ -851,6 +1012,27 @@ class _ReviewHandler(BaseHTTPRequestHandler):
             if any(len(values) != 1 for values in fields.values()):
                 raise ValueError("Unexpected form fields")
             form = {key: values[0] for key, values in fields.items()}
+            if cleanup:
+                try:
+                    if set(form) == {"prepare"}:
+                        self._send(200, cleanup.prepare(form["prepare"], lambda job: _selected_path(self.server, job)))
+                    elif set(form) == {"confirm"}:
+                        self._send(303, "", location=cleanup.begin(form["confirm"]))
+                    else:
+                        raise ValueError("Unexpected cleanup fields")
+                except (KeyError, RuntimeError):
+                    self._error(409, "Reopen the saved meeting and confirm one cleanup at a time.")
+                return
+            if private:
+                if set(form) != {"consent"}:
+                    raise ValueError("Unexpected form fields")
+                try:
+                    ticket = private.begin(form["consent"])
+                except (KeyError, RuntimeError):
+                    self._error(409, "Reopen the meeting notes and request one review at a time.")
+                else:
+                    self._send(303, "", location=self.server.review_path + "coach/" + ticket)
+                return
             if form.get("action") not in {"approve", "skip", "resume", "retry", "cancel_processing"} | SHARING_ACTIONS | DELETION_ACTIONS | SPEAKER_ACTIONS:
                 raise ValueError("Unknown action")
             expected = {"job", "revision", "company_id", "action"}
@@ -946,19 +1128,23 @@ class _ReviewHandler(BaseHTTPRequestHandler):
             return
         if form["action"] in SPEAKER_ACTIONS:
             try:
-                if _speaker_removal_pending(self.server, form["job"]):
-                    raise ValueError("This meeting is being removed. Speaker corrections are unavailable.")
-                item = _speaker_record(self.server, form["job"])
-                speaker = next((speaker for speaker in item["speakers"] if speaker["id"] == form["speaker_id"]), None)
-                if item["revision"] != form["revision"] or speaker is None:
-                    raise ValueError("Speaker details changed. Reload before saving a correction.")
-                if form["action"] == "speaker_forget" and speaker.get("remembered") is not True:
-                    raise ValueError("This identity is not saved for future suggestions.")
-                if form["action"] == "speaker_refresh_notes" and item.get("notes_status") not in ("failed", "stale"):
-                    raise ValueError("A notes retry is no longer needed. Refresh this meeting.")
-                self.server.on_speaker(form["action"], form["job"], form["revision"], form["speaker_id"],
-                                       name=form.get("name", ""), email=form.get("email", ""),
-                                       remember=form.get("remember") == "yes")
+                from .cloud_review import open_review
+                # One verified snapshot covers validation, the private edit
+                # and refresh dispatch. A new request always rechecks Drive.
+                with open_review(self.server.review_state, form["job"], self.server.cloud_config):
+                    if _speaker_removal_pending(self.server, form["job"]):
+                        raise ValueError("This meeting is being removed. Speaker corrections are unavailable.")
+                    item = _speaker_record(self.server, form["job"])
+                    speaker = next((speaker for speaker in item["speakers"] if speaker["id"] == form["speaker_id"]), None)
+                    if item["revision"] != form["revision"] or speaker is None:
+                        raise ValueError("Speaker details changed. Reload before saving a correction.")
+                    if form["action"] == "speaker_forget" and speaker.get("remembered") is not True:
+                        raise ValueError("This identity is not saved for future suggestions.")
+                    if form["action"] == "speaker_refresh_notes" and item.get("notes_status") not in ("failed", "stale"):
+                        raise ValueError("A notes retry is no longer needed. Refresh this meeting.")
+                    self.server.on_speaker(form["action"], form["job"], form["revision"], form["speaker_id"],
+                                           name=form.get("name", ""), email=form.get("email", ""),
+                                           remember=form.get("remember") == "yes")
             except Exception as error:
                 self._send(409, _page('<h1>Couldn’t update speaker</h1><p>' + _escape(str(error)[:500])
                                      + '</p><p><a href="' + _escape(_selected_path(self.server, form["job"], tab="speakers"))
@@ -1033,6 +1219,20 @@ class _ReviewHandler(BaseHTTPRequestHandler):
 
 
 class _LoopbackReviewServer(HTTPServer):
+    private_review = None
+    cleanup = None
+
+    def service_actions(self):
+        if self.private_review:
+            self.private_review.expire()
+
+    def server_close(self):
+        if self.cleanup:
+            self.cleanup.close()
+        if self.private_review:
+            self.private_review.close()
+        super().server_close()
+
     def server_bind(self):
         # HTTPServer normally looks up the machine's DNS name before listening.
         # This private URL always uses its bound numeric loopback address.
@@ -1043,7 +1243,7 @@ class _LoopbackReviewServer(HTTPServer):
 def create_server(state, on_decision=None, resume_options=None, on_resume=None,
                   processing_options=None, on_retry=None, sharing_options=None, on_sharing=None,
                   deletion_options=None, on_delete=None, cancellation_options=None, on_cancel_processing=None,
-                  speaker_options=None, on_speaker=None, action_summaries=None):
+                  speaker_options=None, on_speaker=None, action_summaries=None, coaching_config=None, cleanup_config=None):
     """Create an unstarted loopback server. Caller owns shutdown/server_close."""
     for callback in (on_decision, resume_options, on_resume, processing_options, on_retry,
                      sharing_options, on_sharing, deletion_options, on_delete, cancellation_options, on_cancel_processing,
@@ -1056,12 +1256,19 @@ def create_server(state, on_decision=None, resume_options=None, on_resume=None,
     finally:
         reviews.close()
     server = _LoopbackReviewServer(("127.0.0.1", 0), _ReviewHandler)
+    if coaching_config is not None:
+        from .private_review import PrivateReview
+        server.private_review = PrivateReview(review_state, coaching_config)
     server.review_state = review_state
     server.review_host = "127.0.0.1:" + str(server.server_address[1])
     server.review_origin = "http://" + server.review_host
     server.review_path = "/" + secrets.token_urlsafe(32) + "/"
     server.review_url = server.review_origin + server.review_path
+    if cleanup_config is not None:
+        from .cleanup_review import CleanupReview
+        server.cleanup = CleanupReview(review_state, cleanup_config, server.review_path)
     server.on_decision = on_decision
+    server.cloud_config = cleanup_config or coaching_config
     server.resume_options = resume_options
     server.on_resume = on_resume
     server.processing_options = processing_options
@@ -1081,7 +1288,8 @@ def create_server(state, on_decision=None, resume_options=None, on_resume=None,
 def serve_review(state, on_decision=None, open_browser=True, timeout_seconds=1800, on_ready=None,
                  resume_options=None, on_resume=None, processing_options=None, on_retry=None,
                  sharing_options=None, on_sharing=None, deletion_options=None, on_delete=None,
-                 cancellation_options=None, on_cancel_processing=None, speaker_options=None, on_speaker=None, action_summaries=None):
+                 cancellation_options=None, on_cancel_processing=None, speaker_options=None, on_speaker=None,
+                 action_summaries=None, coaching_config=None, cleanup_config=None, recent=False, playback_grace=False):
     """Serve until timeout. Closing the UI never discards saved decisions."""
     if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
             or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 86400):
@@ -1089,10 +1297,35 @@ def serve_review(state, on_decision=None, open_browser=True, timeout_seconds=180
     server = create_server(state, on_decision, resume_options, on_resume, processing_options, on_retry,
                            sharing_options, on_sharing, deletion_options=deletion_options, on_delete=on_delete,
                            cancellation_options=cancellation_options, on_cancel_processing=on_cancel_processing,
-                           speaker_options=speaker_options, on_speaker=on_speaker, action_summaries=action_summaries)
-    timer = threading.Timer(timeout_seconds, server.shutdown)
+                           speaker_options=speaker_options, on_speaker=on_speaker, action_summaries=action_summaries,
+                           coaching_config=coaching_config, cleanup_config=cleanup_config)
+    library = None
+    cancelled = threading.Event()
+    deadline = time.monotonic() + 86400
+
+    def expire():
+        # Default Library launches may finish an ongoing Drive stream. Keep
+        # explicit CLI timeouts strict and never exceed the 24-hour limit.
+        while playback_grace and library is not None:
+            remaining = min(library.playback_until, deadline) - time.monotonic()
+            if remaining <= 0:
+                break
+            if cancelled.wait(remaining):
+                return
+        server.shutdown()
+
+    timer = threading.Timer(timeout_seconds, expire)
     timer.daemon = True
+    windows = ExitStack()
     try:
+        if recent:
+            # A partial local update or a second unavailable loopback socket
+            # must not make the owner's review and filing actions unreachable.
+            try:
+                from .library_server import recent_window
+                library = windows.enter_context(recent_window(server))
+            except (ImportError, OSError):
+                server.library_url = None
         if on_ready:
             on_ready(server.review_url)
         if open_browser:
@@ -1100,5 +1333,7 @@ def serve_review(state, on_decision=None, open_browser=True, timeout_seconds=180
         timer.start()
         server.serve_forever(poll_interval=0.1)
     finally:
+        cancelled.set()
         timer.cancel()
+        windows.close()
         server.server_close()

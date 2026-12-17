@@ -339,7 +339,8 @@ class SharingDrive:
             fill.update(state="dispatched", dispatched_at=time.time())
             save()
             try:
-                self._call("batch_update_document", {"document_id": identity, "requests": fill["requests"],
+                requests = fill.get("requests") or notes_plan(fill["template"], snapshot["notes_payload"])["requests"]
+                self._call("batch_update_document", {"document_id": identity, "requests": requests,
                     "write_control": {"requiredRevisionId": fill["revision"]}}, guard)
             except Exception as error:
                 if getattr(error, "outcome_unknown", True) is False:

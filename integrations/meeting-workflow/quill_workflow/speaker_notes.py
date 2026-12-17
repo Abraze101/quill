@@ -99,7 +99,10 @@ def read_status(state, job):
 
 
 def _status(store, job, state, error=None):
+    from quill_workflow.cloud_review import archived
     directory = store._directory(job)
+    if error is not None and archived(store.state, job):
+        error = "Private notes could not refresh. Check the connection and try again."
     error = " ".join(str(error).split())[:500] if error is not None else None
     atomic_json(directory / "notes-status.json", {"schema_version": 1, "state": state,
                 "error": error, "updated": time.time()})
@@ -223,6 +226,12 @@ def start_refresh(state, job, config_path):
     _job(job)
     state = Path(state).expanduser().absolute()
     store = SpeakerCorrections(state)
+    from quill_workflow.cloud_review import open_review
+    with open_review(state, job, config_path):
+        return _launch_refresh(state, job, config_path, store)
+
+
+def _launch_refresh(state, job, config_path, store):
     # Check availability and configuration before creating a background child.
     with job_lock(state, job):
         store._snapshot(job)
@@ -252,7 +261,8 @@ def refresh(state, job, config_path, *, inherited_fd=None, wakeup=False):
     _job(job)
     state = Path(state).expanduser().absolute()
     store = SpeakerCorrections(state)
-    with _worker_lock(state, job, inherited_fd, wakeup):
+    from quill_workflow.cloud_review import open_review
+    with _worker_lock(state, job, inherited_fd, wakeup), open_review(state, job, config_path) as cloud:
         try:
             with job_lock(state, job):
                 transcript, original, bundle, revision = store._snapshot(job)
@@ -261,6 +271,10 @@ def refresh(state, job, config_path, *, inherited_fd=None, wakeup=False):
                 from quill_workflow.review_library import _Sources
                 sources = _Sources(state)
                 try:
+                    from quill_workflow.inference import saved_profile, managed
+                    frozen = sources.rows(job)[1].get(job, {}).get("notes", {}).get("settings", {})
+                    if saved_profile(frozen) and managed("notes", load_config(config_path).get("notes", {})):
+                        settings["prefer_astra"] = True
                     existing = load_reviewed_notes(sources, job, transcript, original, bundle)
                 finally:
                     sources.close()
@@ -286,14 +300,20 @@ def refresh(state, job, config_path, *, inherited_fd=None, wakeup=False):
                 rendered = render_notes(notes, transcript)
                 binding = _bindings(transcript, original, bundle, notes)
                 with job_lock(state, job):
+                    if cloud:
+                        cloud.guard()
                     current_transcript, current_original, current_bundle, current_revision = store._snapshot(job)
                     if (revision != current_revision or binding != _bindings(
                             current_transcript, current_original, current_bundle, notes)):
                         raise WorkflowError("Speaker names changed during notes refresh; retry with the latest names")
-                    directory = store._directory(job)
-                    atomic_json(directory / "notes.json", notes)
-                    atomic_json(directory / "notes-binding.json", binding)
-                    _atomic_text(directory / "notes-reviewed.md", rendered)
+                    if cloud:
+                        cloud.update({"results/speakers/notes.json": notes,
+                                      "results/speakers/notes-binding.json": binding})
+                    else:
+                        directory = store._directory(job)
+                        atomic_json(directory / "notes.json", notes)
+                        atomic_json(directory / "notes-binding.json", binding)
+                        _atomic_text(directory / "notes-reviewed.md", rendered)
                     _status(store, job, "succeeded")
                 return notes
         except (OSError, ValueError, TypeError, WorkflowError) as error:

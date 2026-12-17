@@ -26,6 +26,21 @@ but recovery still treats the session as unfinished. Cancellation and processing
 holds are checked before each write; retry still requires the saved recording
 intent and processing approval.
 
+If the engine fails to read a track, Quill tries that track once more. A
+missing file goes straight to the failed-track check. A readable track with
+no recognized speech needs no retry.
+
+- **Partial transcript** means one track produced speech and the other
+  failed. Quill saves the usable words and names the failed source in
+  `transcription_failed_sources`. Review the warning before filing. The
+  retry command leaves that saved transcript intact.
+- **Transcription failed** means at least one track failed and there were
+  no usable words. Quill leaves the recording eligible for a later retry
+  without writing an empty completion marker.
+- **No speech detected** means the engine read every listed track and
+  returned no words. Quill records `no_speech_detected` and pauses notes
+  and final filing. Check the recording before deciding what to keep.
+
 When recorded microphone or system-audio metadata reports an interruption or
 capture failure, the transcript includes bounded `capture_quality` evidence and
 one readable warning. Clean reports and older metadata without capture reports

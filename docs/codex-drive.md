@@ -7,6 +7,10 @@ its category folders, and a notes format before enabling it. Each job saves its
 settings and approved destination; later configuration changes do not rewrite
 existing decisions.
 
+For a second account and a private upload folder, see [Two Drive accounts](drive-destinations.md).
+The native account selector manages the primary connection. The meeting picker
+shows both destinations for recordings made after pairing.
+
 In **Settings → Google Drive**, choose the connected account that owns the
 Meetings folder. Choose an account even when the list contains only one. If the
 account is missing, connect Google Drive in Codex, then refresh Quill's list.
@@ -212,7 +216,7 @@ automatically.
 
 This uploader requires its own Desktop OAuth client and consent. It cannot reuse the Codex connector's login. In a Google Cloud project, enable the Google Drive API, configure the OAuth consent screen, then create a **Desktop app** client under Google Auth platform → Clients and download its JSON. Keep that file outside the checkout. Follow Google's [Desktop OAuth setup](https://developers.google.com/identity/protocols/oauth2/native-app) and [credential creation instructions](https://developers.google.com/workspace/guides/create-credentials).
 
-The setup requests `https://www.googleapis.com/auth/drive`, which permits reading, creating, changing and deleting Drive files. This scope is needed by this implementation to inspect the existing folders created through the other connection. Quill uses this access to verify folders, prepare recording uploads and move its own completed recording files into the chosen folder. Viewers inherit access from that folder. Sign in as the owner of the existing Meetings folder. Setup verifies that account before saving credentials.
+The original single-account setup requests `https://www.googleapis.com/auth/drive`, which permits reading, creating, changing and deleting Drive files. This scope is needed by this implementation to inspect the existing folders created through the other connection. Quill uses this access to verify folders, prepare recording uploads and move its own completed recording files into the chosen folder. Viewers inherit access from that folder. Sign in as the owner of the existing Meetings folder. Setup verifies that account before saving credentials.
 
 Run from the checkout, substituting the client path and exact owning email:
 

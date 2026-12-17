@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Quill Library</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="library.css">
+  <script type="module" src="library.js"></script>
+</head>
+<body>
+  <header class="toolbar">
+    <button id="menu" class="icon compact" aria-label="Show locations" aria-controls="locations" aria-expanded="false" data-icon="sidebar"></button>
+    <div class="brand"><span data-icon="feather"></span><strong>Quill</strong><span aria-hidden="true">/</span>Library</div>
+    <div class="tools">
+      <button id="refresh" class="icon" aria-label="Refresh Library" title="Refresh Library" data-icon="refresh"></button>
+      <a id="center" class="control" target="_blank" rel="noopener noreferrer" hidden>
+        <span class="wide">Processing Center</span><span class="short">Review</span><span data-icon="external"></span>
+      </a>
+    </div>
+  </header>
+  <main id="app">
+    <button id="scrim" tabindex="-1" aria-label="Close locations" hidden></button>
+    <aside id="locations" aria-label="Library navigation">
+      <div class="drawer compact"><strong>Library</strong><button id="close-menu" class="icon" data-icon="close" aria-label="Close locations"></button></div>
+      <nav id="nav" aria-label="Views and locations"></nav>
+    </aside>
+    <section id="inbox" aria-labelledby="list-title">
+      <div class="list-head">
+        <div class="line">
+          <h1 id="list-title" tabindex="-1">Recent</h1>
+          <button class="icon" id="select" title="Organize local recordings" aria-label="Organize local recordings" data-icon="select" hidden></button>
+          <button class="icon" id="new" title="New local collection" aria-label="New local collection" data-icon="add" hidden></button>
+        </div>
+        <label class="search"><span data-icon="search"></span>
+          <input id="search" type="search" placeholder="Find a meeting" aria-label="Filter by title, participant, date or folder" autocomplete="off" maxlength="160">
+        </label>
+        <div id="location-info" hidden></div>
+        <div id="selection" hidden></div>
+      </div>
+      <div class="scroll" id="rows" aria-label="Meetings"><p class="hint">Loading meetings…</p></div>
+    </section>
+    <article id="reader" aria-label="Meeting">
+      <header id="heading" hidden></header>
+      <div id="tabs" role="tablist" aria-label="Meeting details" hidden></div>
+      <div id="find" hidden>
+        <label class="search"><span data-icon="search"></span><input id="query" type="search" placeholder="Find in transcript" aria-label="Find in transcript" maxlength="160" autocomplete="off"></label>
+        <span id="matches" role="status"></span>
+        <button id="previous" class="icon" aria-label="Previous match" data-icon="up"></button>
+        <button id="next" class="icon" aria-label="Next match" data-icon="down"></button>
+        <button id="export" class="icon" aria-label="Export transcript" title="Export transcript" data-icon="download"></button>
+      </div>
+      <section class="scroll" id="content" role="tabpanel" tabindex="0" aria-label="Select a meeting"></section>
+      <footer id="player" hidden>
+        <div class="line"><button id="play" class="play" aria-label="Play"></button>
+          <span id="elapsed">0:00</span><input type="range" id="scrub" value="0" min="0" max="1" step=".01" aria-label="Playback position">
+          <span id="length"></span>
+          <select id="track" aria-label="Audio track"></select>
+        </div>
+        <div id="audio-message" role="status" hidden></div>
+        <audio id="audio" preload="none"></audio>
+      </footer>
+    </article>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="editor">
+      <h2 id="dialog-title"></h2>
+      <p id="dialog-help"></p>
+      <label id="name-box">Name<input id="name" maxlength="80" autocomplete="off"></label>
+      <label id="target-box">Collection<select id="target"></select></label>
+      <p id="dialog-error" role="alert" hidden></p>
+      <div class="tools"><button class="control" type="button" id="cancel">Cancel</button><button class="control primary" type="submit" id="save">Save</button></div>
+    </form>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+  <noscript>Open the original Processing Center with Quill’s classic review option.</noscript>
+</body>
+</html>

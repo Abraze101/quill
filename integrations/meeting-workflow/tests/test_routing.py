@@ -240,6 +240,33 @@ class RoutingTests(unittest.TestCase):
             with self.subTest(transcript=transcript), self.assertRaises(RoutingError):
                 self.reviews.propose("job-1", transcript, self.companies, self.suggestion)
 
+    def test_only_a_native_empty_success_can_report_silence(self):
+        from quill_workflow.routing import transcript_identity
+        silent = {"no_speech_detected": True, "segments": []}
+        raw = json.dumps(silent).encode()
+        self.assertEqual(transcript_identity(raw, allow_silence=True), (hashlib.sha256(raw).hexdigest(), 0))
+        with self.assertRaises(RoutingError):
+            self.reviews.propose("job-1", raw, self.companies, self.suggestion)
+        for data in (dict(silent, segments=[{"text": "a word"}]), dict(silent, no_speech_detected=1),
+                     dict(silent, transcription_failed_sources=["system"]), {"segments": []},
+                     dict(silent, transcription_failed_sources=["mic", "system"])):
+            with self.subTest(data=data), self.assertRaises(RoutingError):
+                transcript_identity(json.dumps(data).encode(), allow_silence=True)
+
+    def test_partial_source_always_requires_a_decision_bound_to_that_exact_input(self):
+        source = json.dumps(dict(json.loads(self.transcript), transcription_failed_sources=["mic"])).encode()
+        row = self.reviews.propose("partial", source, self.companies, self.suggestion, review_required=False)
+        self.assertEqual((row["status"], row["untranscribed_source"]), ("pending", "mic"))
+        self.assertIsNone(row["suggestion"])
+        self.assertIsNone(self.reviews.route("partial", source, self.companies))
+        approved = self.reviews.approve("partial", "acme-health", row["revision"])
+        self.assertEqual(self.reviews.bind_early_decision("partial", source, self.companies), approved)
+        self.assertEqual(self.reviews.route("partial", source, self.companies)["company_id"], "acme-health")
+        with self.assertRaises(StaleReviewError):
+            self.reviews.route("partial", self.transcript, self.companies)
+        with self.assertRaises(StaleReviewError):
+            self.reviews.bind_early_decision("partial", source + b"\n", self.companies)
+
     def explicit_suggestion(self, text, company="acme", kind="ownership", index=0):
         return {"schema_version": 2, "company_id": company, "confidence": "high",
                 "reason": "The speaker directly identifies the meeting's company.",
@@ -402,6 +429,34 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(StaleReviewError):
             self.reviews.route("leaf", source, changed)
 
+    def test_shared_destinations_require_a_choice_under_both_automatic_policies(self):
+        companies = self.nested_companies()
+        companies[1]["drive_reader_emails"] = ["viewer@example.com"]
+        text = "Please file this meeting under Acme Studio / Sales Meetings."
+        suggestion = self.explicit_suggestion(text, "studio-sales", "filing_request")
+        for source in ("mic", "system", None):
+            segment = {"text": text}
+            if source:
+                segment["source"] = source
+            transcript = json.dumps({"segments": [segment]}).encode()
+            for required, explicit in ((True, True), (False, True), (False, False)):
+                with self.subTest(source=source, required=required, explicit=explicit):
+                    job = f"shared-{source}-{required}-{explicit}"
+                    def propose():
+                        return self.reviews.propose(job, transcript, companies, suggestion,
+                            review_required=required, auto_file_explicit_companies=explicit)
+                    pending = propose()
+                    self.assertEqual(pending["status"], "pending")
+                    self.assertEqual(pending["suggestion"], suggestion)
+                    self.assertIsNone(pending["approved_route"])
+                    self.assertIsNone(pending["automatic_basis"])
+                    self.assertIsNone(pending["decision_source"])
+                    approved = self.reviews.approve(job, "studio-sales", pending["revision"])
+                    self.assertEqual(propose(), approved)
+                    route = self.reviews.route(job, transcript, companies)
+                    self.assertEqual(route["drive_reader_emails"], ["viewer@example.com"])
+                    self.assertEqual(route["drive_folder_id"], companies[1]["drive_folder_id"])
+
     def test_registered_rename_preserves_frozen_route_and_new_approvals_use_current_name(self):
         parent, old, _ = self.nested_companies()
         old["drive_reader_emails"] = ["alex@example.com"]
@@ -424,8 +479,10 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(StaleReviewError):
             self.reviews.route("old", self.transcript, [parent, live])
 
-        current = self.reviews.propose("new", self.transcript, [parent, live], suggestion,
-                                       review_required=False)["approved_route"]
+        pending = self.reviews.propose("new", self.transcript, [parent, live], suggestion,
+                                       review_required=False)
+        self.assertEqual(pending["status"], "pending")
+        current = self.reviews.approve("new", live["id"], pending["revision"])["approved_route"]
         self.assertEqual(current["company_name"], live["name"])
         self.assertEqual(current["drive_folder_path"], live["drive_folder_path"])
         self.assertEqual(current["drive_reader_emails"], ["alex@example.com"])
@@ -440,8 +497,10 @@ class RoutingTests(unittest.TestCase):
         historical.pop("previous_folder_names")
         historical["drive_folder_path"][-1]["name"] = "Prospect Calls"
         historical["name"] = "Acme Studio / Prospect Calls"
-        approved = self.reviews.propose("old", self.transcript, [historical],
-            dict(self.suggestion, company_id=historical["id"]), review_required=False)["approved_route"]
+        pending = self.reviews.propose("old", self.transcript, [historical],
+            dict(self.suggestion, company_id=historical["id"]), review_required=False)
+        self.assertEqual(pending["status"], "pending")
+        approved = self.reviews.approve("old", historical["id"], pending["revision"])["approved_route"]
         self.assertTrue(matches_destination(live, approved))
         for key, value in (("company_id", "unrelated"), ("company_name", live["name"]),
                            ("drive_folder_id", "new-destination-001"), ("drive_reader_emails", []),

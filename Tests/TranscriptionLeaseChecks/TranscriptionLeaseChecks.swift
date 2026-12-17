@@ -74,12 +74,25 @@ actor ParakeetEngine: TranscriptionEngine {
     nonisolated let name = "synthetic"
     nonisolated let model = "no-model"
     var speakerStatus: SpeakerIdentificationState = .disabled
+    private var retriedTrack = false
     func prepare() async throws { try await EngineProbe.shared.prepare() }
     func transcribe(_ audio: URL) async throws -> [TranscriptSegment] {
         speakerStatus = .disabled
         return try await EngineProbe.shared.transcribe()
     }
     func transcribe(_ audio: URL, identifySpeakers: Bool) async throws -> [TranscriptSegment] {
+        switch audio.deletingLastPathComponent().lastPathComponent {
+        case "retry-guest" where audio.lastPathComponent == "system.caf" && !retriedTrack:
+            retriedTrack = true
+            throw CocoaError(.fileReadUnknown)
+        case "failed-mic" where audio.lastPathComponent == "mic.caf":
+            throw CocoaError(.fileReadCorruptFile)
+        case "unreadable-pair": throw CocoaError(.fileReadCorruptFile)
+        case "one-failed-other-quiet" where audio.lastPathComponent == "system.caf":
+            throw CocoaError(.fileReadCorruptFile)
+        case "quiet-pair", "one-failed-other-quiet": return []
+        default: break
+        }
         guard identifySpeakers else { return try await transcribe(audio) }
         let fixture = audio.deletingLastPathComponent().lastPathComponent
         if fixture == "owner-competing", audio.lastPathComponent == "mic.caf" {
@@ -328,6 +341,7 @@ struct TranscriptionLeaseChecks {
         await coordinator.enqueue(missing)
         precondition(!FileManager.default.fileExists(atPath: missing.path), "Missing recording was recreated")
         try await checkCanonicalSpeakers(root: root, coordinator: coordinator)
+        try await checkTrackFailures(root: root.appendingPathComponent("track-outcomes"))
         try await checkRemoteMicrophoneOwner(root: root, coordinator: coordinator)
         try await checkFailedWritesRemainPending(root: root, coordinator: coordinator)
         try await checkRetriedWorkflowHandoff(root: root.appendingPathComponent("two-phase-check"))
@@ -726,6 +740,48 @@ struct TranscriptionLeaseChecks {
         precondition(FileManager.default.fileExists(atPath: url.path), "Transcript missing: \(session.lastPathComponent)")
     }
 
+    private static func checkTrackFailures(root: URL) async throws {
+        let probe = StatusProbe()
+        let coordinator = TranscriptionCoordinator(journal: CompletionJournal(directory: root.appendingPathComponent("journal")))
+        await coordinator.setStatusHandler { probe.update($0) }
+        for name in ["quiet-pair", "unreadable-pair", "one-failed-other-quiet"] {
+            let directory = root.appendingPathComponent(name + "-root")
+            let session = try fixture(name, root: directory)
+            await coordinator.enqueue(session)
+            try await waitUntil("Track checks did not finish") { await !coordinator.hasWorkForUpdate }
+            let hasTranscript = FileManager.default.fileExists(atPath: session.appendingPathComponent("transcript.json").path)
+            precondition(hasTranscript == (name == "quiet-pair"))
+            if hasTranscript {
+                let data = try Data(contentsOf: session.appendingPathComponent("transcript.json"))
+                let record = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                precondition(record["no_speech_detected"] as? Bool == true && record["transcription_failed_sources"] == nil)
+            }
+            if name != "quiet-pair" {
+                guard case .failed = probe.read() else { preconditionFailure("Missing track failure") }
+            }
+            let retry = await coordinator.retryPending(root: directory)
+            precondition(retry == .queued(name == "quiet-pair" ? 0 : 1))
+            try await waitUntil("Track retry did not finish") { await !coordinator.hasWorkForUpdate }
+        }
+        for name in ["retry-guest", "failed-mic"] {
+            let session = try fixture(name, root: root.appendingPathComponent(name + "-root"))
+            let before = await EngineProbe.shared.callCount()
+            await coordinator.enqueue(session)
+            try await waitUntil("Track recovery did not finish") { await !coordinator.hasWorkForUpdate }
+            let count = await EngineProbe.shared.callCount() - before
+            let data = try Data(contentsOf: session.appendingPathComponent("transcript.json"))
+            let record = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            let segments = record["segments"] as! [[String: Any]]
+            let markdown = try String(contentsOf: session.appendingPathComponent("transcript.md"), encoding: .utf8)
+            if name == "retry-guest" {
+                precondition(segments.count == 2 && count == 2 && record["transcription_failed_sources"] == nil)
+            } else {
+                precondition(segments.count == 1 && count == 1 && record["transcription_failed_sources"] as? [String] == ["mic"])
+                precondition(markdown.contains("could not transcribe the microphone track"))
+            }
+        }
+    }
+
     private static func checkCanonicalSpeakers(root: URL, coordinator: TranscriptionCoordinator) async throws {
         for suffix in ["speakers", "speakers-unavailable", "speakers-missing-track", "speakers-skipped-track", "speakers-v2", "speakers-v3"] {
             let session = try fixture(suffix, root: root)
@@ -781,6 +837,8 @@ struct TranscriptionLeaseChecks {
                 precondition(Set(map.keys) == Set(["mic_speaker_1"]))
                 precondition(segments.count == 1 && segments[0]["source"] as? String == "mic")
                 precondition(markdown.contains("Speaker detection partial."))
+                precondition(json["transcription_failed_sources"] as? [String] == ["system"])
+                precondition(markdown.contains("could not transcribe the system audio track"))
                 continue
             } else if suffix == "speakers-unavailable" {
                 precondition(map.isEmpty && status["status"] as? String == "unavailable")

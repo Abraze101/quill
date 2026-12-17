@@ -61,6 +61,12 @@ class SharingReviews:
 
     def put(self, record):
         record["updated"] = time.time()
+        from .cloud_review import enrolled
+        if enrolled(self.state, record["job"]):
+            # A preview can be rendered again from the source-bound notes.
+            record = copy.deepcopy(record)
+            record.pop("preview", None)
+            record.get("journal", {}).get("fill", {}).pop("requests", None)
         with self.db:
             self.db.execute("INSERT INTO sharing_reviews VALUES (?,?) ON CONFLICT(job) DO UPDATE SET record=excluded.record",
                             (record["job"], json.dumps(record, ensure_ascii=False, allow_nan=False)))
@@ -142,10 +148,15 @@ class SharingReviews:
             raise WorkflowError("Automatic calendar lookup needs its activation time")
         if automatic_calendar_suggestions_since(load_config(self.config_path)) != since:
             return None
-        if job not in self._eligible_automatic_jobs(since):
+        from .cloud_review import archived
+        # A missing suggestions record is not consent to fetch cloud content
+        # in a background sweep. Only an explicit review may reopen it.
+        if archived(self.state, job) or job not in self._eligible_automatic_jobs(since):
             return None
         try:
             with self.locked(job):
+                if archived(self.state, job):  # May have finished while acquiring the lease.
+                    return None
                 record = self.get(job)
                 now = time.time()
                 if record:
@@ -272,6 +283,7 @@ class SharingReviews:
                                      if refreshable else
                                      "The saved meeting notes changed. This sharing approval is no longer valid"))
                 return result
+            result["preview"] = snapshot["preview"]
         result["retryable"] = result["status"] == "needs_attention" and record.get("attempts", 0) < 3
         return result
 
@@ -311,7 +323,10 @@ class SharingReviews:
         from .local_deletion import deleted_jobs, stopped_jobs
         removed, stopped = deleted_jobs(self.state, job), stopped_jobs(self.state, job)
         cards = []
+        from .cloud_review import archived
         for job in jobs:
+            if not arguments and archived(self.state, job):
+                continue  # Lists must never fetch private transcripts.
             if job in removed:
                 continue
             if job in stopped:
@@ -439,12 +454,23 @@ class SharingReviews:
                 self.put(record)
 
     def _suggestion_context(self, job, snapshot):
+        from .cloud_review import open_review
+        with open_review(self.state, job, self.config_path) as cloud:
+            return self._calendar_context(job, snapshot, cloud)
+
+    def _calendar_context(self, job, snapshot, cloud):
         # Read only the bounded metadata and validated names already bound to
         # this notes review. Calendar receives time bounds, never the transcript.
         recording = self.state / "recordings" / job
-        metadata_path = safe_member(recording, "meta.json")
-        notes_path = safe_member(self.state / "results" / job / "notes", "notes.json")
+        metadata_path = "recordings/meta.json" if cloud else safe_member(recording, "meta.json")
+        notes_path = ("results/notes/notes.json" if cloud else
+                      safe_member(self.state / "results" / job / "notes", "notes.json"))
         def read_bound(path, key, limit):
+            if cloud:
+                data = cloud.files[path]
+                if len(data) > limit or hashlib.sha256(data).hexdigest() != snapshot["binding"][key]:
+                    raise WorkflowError("The saved meeting changed before calendar lookup")
+                return json.loads(data)
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(descriptor, "rb") as source:
                 info = os.fstat(source.fileno())

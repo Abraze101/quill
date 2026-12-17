@@ -64,6 +64,14 @@ def _nonfinite(value):
 
 
 def _processing(queue, job):
+    from .cloud_review import selected
+    cloud = selected(queue.state, job)
+    if cloud:
+        cloud.guard()
+        approval = json.loads(cloud.files["recordings/recording-safety.json"])
+        _require(approval["review_status"] == "approved" and approval["phase"] == "finished",
+                 "The recording approval changed")
+        return approval
     from .local_naming import session_path
     original = session_path(queue, job)
     _require(not original.is_symlink() and original.is_dir(), "The original recording is unavailable")
@@ -88,7 +96,9 @@ def sharing_snapshot(state, config_path, job):
     earlier review. Audio archival is intentionally not a dependency.
     """
     try:
-        return _snapshot(state, config_path, job)
+        from .cloud_review import open_review
+        with open_review(state, job, config_path):
+            return _snapshot(state, config_path, job)
     except SharingSourceError:
         raise
     except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error,
@@ -102,8 +112,16 @@ def _snapshot(state, config_path, job):
     state = Path(state).expanduser().absolute()
     _require(not state.is_symlink() and state.is_dir(), "The workflow state is unavailable")
     reads = {}
+    from .cloud_review import read_part, enrolled
+    from .cloud_trash import redact
 
     def read(relative, limit=20_000_000):
+        claimed, raw = read_part(state, relative)
+        if claimed:
+            _require(isinstance(raw, bytes) and 0 < len(raw) <= limit and reads.get(relative, raw) == raw,
+                     "The private review data changed")
+            reads[relative] = raw
+            return json.loads(raw, parse_constant=_nonfinite)
         path = state / relative
         _require(path.is_relative_to(state), "Sharing sources must remain in the workflow state")
         for parent in (path, *path.parents):
@@ -143,7 +161,8 @@ def _snapshot(state, config_path, job):
     _require(settings.get("type") == "codex_drive" and settings.get("text_format") == NATIVE_TEMPLATE_FORMAT,
              "Sharing requires an already-filed native meeting document")
     frozen = route_settings(tasks["route"]["settings"])
-    config = load_config(config_path)
+    from .drive_destinations import live as account_config
+    config = account_config(load_config(config_path), settings)
     account_link_id = _account_link_id(settings, config)
     current_route = route_settings(config.get("route", {}))
     _require(frozen.get("enabled") is True and current_route.get("enabled") is True
@@ -158,7 +177,8 @@ def _snapshot(state, config_path, job):
     result = Path("results") / job
     recording = Path("recordings") / job
     transcript_file = result / "input/transcript.json"
-    if not os.path.lexists(state / transcript_file):
+    claimed, raw = read_part(state, transcript_file)
+    if (claimed and raw is None) or (not claimed and not os.path.lexists(state / transcript_file)):
         transcript_file = recording / "transcript.json"
     transcript = read(transcript_file)
     transcript_bytes = reads[transcript_file]
@@ -271,7 +291,9 @@ def _snapshot(state, config_path, job):
                     "route_sha256": _hash(route), "routing_revision": review["revision"],
                     "processing_approval_sha256": _hash(approval),
                     "routing_review_sha256": _hash(review), "private_payload_sha256": payload_hash,
-                    "journal_sha256": _bytes_hash(reads[result / "drive-publish.json"])}}
+                    # New jobs never bind approval to transient Google edit bodies.
+                    "journal_sha256": (_hash(redact(copy.deepcopy(journal))) if enrolled(state, job)
+                                       else _bytes_hash(reads[result / "drive-publish.json"]))}}
     if route.get("drive_reader_emails"):
         # A draft prepared under the filed Notes folder would already have
         # readers. Keep attendee drafts in the private parent of the filing leaf.
@@ -298,7 +320,7 @@ def _snapshot(state, config_path, job):
                  and json.loads(fresh[stage]["settings"]) == tasks[stage]["settings"]
                  and json.loads(fresh[stage]["receipt"]) == tasks[stage]["receipt"],
                  "The meeting's processing status changed during review")
-    current_config = load_config(config_path)
+    current_config = account_config(load_config(config_path), settings, route)
     _require(_account_link_id(settings, current_config) == account_link_id,
              "The Drive account changed during review")
     current_route = route_settings(current_config.get("route", {}))

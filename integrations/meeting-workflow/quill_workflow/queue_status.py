@@ -7,9 +7,18 @@ from .worker_supervision import health
 
 STAGE_LABELS = {"notes": "Writing notes", "route": "Checking the filing destination",
                 "archive": "Filing recording", "publish": "Uploading notes",
+                "processing_media": "Saving recording in Processing",
+                "processing_notes": "Saving notes in Processing",
                 "prepare_media": "Uploading recording privately"}
 INTENTIONAL_HOLDS = {"Stage disabled in current configuration", "Required routing is disabled",
                      "Choose this meeting's company in the routing review"}
+
+
+def can_retry(task):
+    """Only the new private upload holds can be retried without changing their inputs."""
+    from .pipeline import INBOX, PREPARE_MEDIA
+    return (task["stage"] != PREPARE_MEDIA and task["receipt"] is None
+            and (task["status"] in ("failed", "retry") or task["stage"] in INBOX and task["status"] == "held"))
 
 
 def retry_revision(tasks):
@@ -76,13 +85,23 @@ def meetings(queue, job=None, *, summary_tasks=None, stopped=None, skipped=None)
         elif pending:
             state, detail = "queued", "Waiting for an earlier step"
         elif job in skipped:
-            state, detail = "idle", "Kept local"
-        retryable = summary_tasks is None and job not in cancelled and not running and not any(task["status"] == "safety_held" for task in saved) and any(task["stage"] != "prepare_media" and task["status"] in ("failed", "retry")
-                                       and task["receipt"] is None for task in saved)
+            staged = any(task["stage"] in ("processing_media", "processing_notes") for task in all_tasks)
+            state, detail = "idle", "Drive filing stopped" if staged else "Kept local"
+        retryable = (summary_tasks is None and job not in cancelled and not running
+                     and not any(task["status"] == "safety_held" for task in saved)
+                     and any(can_retry(task) for task in saved))
+        cloud = None
+        if (state == "idle" and job not in skipped and job not in cancelled
+                and (queue.state / "cloud").is_dir()):
+            from .cloud_retention import status as cloud_status
+            cloud = cloud_status(queue.state, job)
+            if cloud:
+                state, detail, version = cloud
+                retryable = summary_tasks is None and bool(version)
         summaries.append({"job": job, "title": titles.get(job, "Meeting"), "state": state,
                           "detail": str(detail)[:500], "retryable": retryable,
-                          "revision": retry_revision(all_tasks) if summary_tasks is None else None,
-                          "stage": chosen["stage"] if chosen else None})
+                          "revision": (version if cloud else retry_revision(all_tasks)) if summary_tasks is None else None,
+                          "stage": "cloud" if cloud else chosen["stage"] if chosen else None})
     return summaries
 
 

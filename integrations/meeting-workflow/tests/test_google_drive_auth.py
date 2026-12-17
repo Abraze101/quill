@@ -85,6 +85,49 @@ class DriveAuthChecks(unittest.TestCase):
         return authorize(self.client, self.credentials, request=self.google,
                          receiver_factory=self.receiver, announce=self.messages.append, **options)
 
+    def test_per_file_authorization_is_exact_and_separate(self):
+        from quill_workflow.google_drive_auth import FILE_SCOPE
+        def limited(method, url, body, headers):
+            result = self.google(method, url, body, headers)
+            if url == TOKEN_URI:
+                result.update(scope=FILE_SCOPE)
+            return result
+
+        with self.assertRaises(DriveAuthNeedsConfiguration):
+            self.setup_auth(per_file=True)
+        self.assertFalse(self.credentials.exists())
+        result = authorize(self.client, self.credentials, expected_email=self.google.account,
+                           per_file=True, request=limited, receiver_factory=self.receiver,
+                           announce=self.messages.append)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.messages[-1]).query)
+        self.assertEqual(query["scope"], [FILE_SCOPE])
+        self.assertEqual(result["scopes"], [FILE_SCOPE])
+        auth = GoogleDriveAuth(self.credentials, request=limited)
+        self.assertEqual(auth.access_token(), self.google.token)
+        self.assertEqual(auth.preflight()["scopes"], [FILE_SCOPE])
+        with self.assertRaises(DriveAuthNeedsConfiguration):
+            GoogleDriveAuth(self.credentials, request=self.google).access_token()
+        initial = self.credentials.read_bytes()
+        with self.assertRaises(DriveAuthNeedsConfiguration):
+            self.setup_auth()
+        self.assertEqual(initial, self.credentials.read_bytes())
+
+    def test_pinned_grant_and_live_owner_are_rechecked_on_credential_replacement(self):
+        from quill_workflow.google_drive_auth import FILE_SCOPE
+        self.write_credentials()
+        auth = GoogleDriveAuth(self.credentials, request=self.google, expected_email=self.google.account,
+                               required_scope=DRIVE_SCOPE)
+        self.assertEqual(auth.verify_owner()["email"], self.google.account)
+        self.google.account = "different@example.test"
+        with self.assertRaises(DriveAuthNeedsConfiguration):
+            auth.verify_owner()
+        before = list(self.google.calls)
+        for update in ({"account_email": self.google.account}, {"scopes": [FILE_SCOPE]}):
+            self.write_credentials(dict(self.data, **update))
+            with self.assertRaises(DriveAuthNeedsConfiguration):
+                auth.access_token()
+        self.assertEqual(before, self.google.calls)
+
     def test_preflight_is_local_only_and_omits_secrets(self):
         self.write_credentials()
         auth = GoogleDriveAuth(self.credentials, request=self.google)

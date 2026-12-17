@@ -2,7 +2,67 @@
 
 The completion worker can apply the existing Anthropic Call Summary instructions through a locally installed Codex CLI and its saved ChatGPT login. No separate model-provider API key or client is required. Codex still sends the supplied transcript to its hosted model; Quill's audio transcription runs on the Mac.
 
-The adapter is `integrations/meeting-workflow/quill_workflow/codex_notes.py`. It receives one transcript, the skill file, an output path, and optional meeting-name context or a validated speaker-identity bundle. It passes their contents to Codex, validates the returned JSON and transcript references, and writes the result atomically. The surrounding completion worker renders Markdown with Summary, Decisions, Next steps and Details, following the user-selected meeting-notes template. Actions include owners and stated deadlines; discussion topics, concerns, assessments and unresolved questions remain in Details. Repeated inline citations and timestamps are omitted, with evidence kept in the local JSON. A repeat with matching input, context and settings reuses the accepted result; exact legacy, earlier clean and template Markdown renderings remain valid for review and filing.
+The adapter is `integrations/meeting-workflow/quill_workflow/codex_notes.py`. It receives one transcript, the skill file, an output path, and optional meeting-name context or a validated speaker-identity bundle. It validates the returned JSON and transcript references before saving. The completion worker renders Summary, Decisions, Next steps and Details. A repeat with matching input, context and settings reuses the accepted result. Earlier Markdown formats remain valid for review and filing.
+
+## Commitments and private coaching
+
+Choose **Review meetings** in the Quill menu, select a completed meeting and open **Notes**.
+For eligible new recordings, Quill separates commitments from proposals. Each
+commitment shows who spoke, who owns the work, the stated deadline and the
+time of the relevant turn. Quill takes the time and speaker from the reviewed
+transcript. An unknown speaker can still make a commitment. A suggestion
+doesn't assign work. Missing names and dates stay unknown.
+
+Choose **Private sales coaching → Review this transcript** to send that meeting's transcript
+text through the signed-in ChatGPT account. Each request is optional. Names
+added by speaker review stay local to coaching. Spoken names may appear in
+the text. Quill checks each quotation against its cited segment and attaches
+the local speaker and time. Use **Back to notes** to return to the meeting.
+A new request requires another click. A refresh cannot resubmit a spent form.
+
+The review offers discovery questions, responses to stated objections,
+questions to revisit, possible follow-up wording and one proposed next step
+when there is evidence. The local server returns the result once. If the
+page closes while a request is pending, the server cancels or discards
+the request after 20 seconds without a check-in. Quill uses a private
+temporary directory for the model response and removes it when the request
+ends. The review has no queue stage, saved note, export, Drive destination,
+CRM action or send action. A failed review doesn't hold up the meeting.
+Quill reserves suggested outbound wording for this private view on new
+profile jobs. Agreed follow-ups still appear in ordinary notes.
+
+Segment boundaries can support estimates of pace, gaps and simultaneous
+mic and system segments. They cannot prove silence, interruptions or tone.
+Quill omits these estimates when capture reports incomplete audio.
+
+## Model selection and audio boundary
+
+The Library update keeps your existing model settings. Automatic enrollment
+in the optional `astra-transcript-v1` profile is off. Jobs already queued
+with the profile keep it. For those jobs, the worker
+verifies the additional CLI's OpenAI signature, requests `gpt-6.3-astra`
+and uses the existing ChatGPT login. Focused speaker review uses the notes
+worker's model. The [Codex non-interactive guide](https://developers.openai.com/codex/noninteractive/)
+explains why `--ignore-user-config` skips personal model preferences.
+
+If the new CLI is unavailable or its result fails, the worker can try the
+original configured CLI once with `gpt-5.6-luna` within the same deadline,
+before publishing any output. The original queue retry limits, manual filing choices and
+receipt checks still apply. The optional coach uses Astra only. Explicit
+model pins, custom adapters and jobs already queued keep their settings.
+
+Parakeet transcribes locally. Notes, speaker review, routing and coaching use
+text. The [Astra model guide](https://developers.openai.com/api/docs/guides/latest-model)
+describes native audio support. In a synthetic test, both tested versions of
+`codex exec` rejected `--audio`. The 0.177.1 and 0.177.4 app servers accepted `localAudio`
+in an ephemeral turn. That separate interface is outside Quill's recording
+workflow. Quill sends no audio to the model. Configured Drive archiving
+continues independently.
+
+The profile applies only to compatible built-in adapters. It requires
+no database migration or rewriting of receipts.
+
+## Note validation
 
 Writing guidance starts with the meeting's outcome or focus, followed by decisions,
 concrete tasks with verified owners, and compact topic details that preserve useful
@@ -138,6 +198,9 @@ Run focused checks with:
 /usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p test_capture_quality.py -v
 /usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p 'test_speaker_*.py' -v
 /usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p test_focused_speaker_review.py -v
+/usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p test_commitments.py -v
+/usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p test_inference_profile.py -v
+/usr/bin/python3 -m unittest discover -s integrations/meeting-workflow/tests -p test_private_coaching.py -v
 ```
 
 The speaker fixtures and fake model processes validate policy and integration behavior; they do not establish accuracy on real speech. Review recorded audio against the labels before treating live naming accuracy as verified.

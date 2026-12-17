@@ -13,8 +13,9 @@ import subprocess
 import tempfile
 import time
 
-from quill_workflow.routing import (RoutingError, RoutingReviews, freeze_companies, matches_destination, preserves_company_map,
-                                    transcript_identity, validate_companies)
+from quill_workflow import inference
+from quill_workflow.routing import (RoutingError, RoutingReviews, decode_transcript, freeze_companies,
+                                    matches_destination, preserves_company_map, transcript_identity, validate_companies)
 from quill_workflow.meeting_title import meeting_participants, meeting_title
 from quill_workflow.meeting_dates import recording_timezone
 from quill_workflow.recording_safety import (FILENAME, RecordingSafetyHold, ProcessingCancelled, check_cancellation,
@@ -23,6 +24,8 @@ from quill_workflow.recording_safety import (FILENAME, RecordingSafetyHold, Proc
 STAGES = ("archive", "notes", "publish")
 ALL_STAGES = STAGES + ("route",)
 PREPARE_MEDIA = "prepare_media"
+INBOX = {"processing_media": "archive", "processing_notes": "publish"}
+QUEUE_STAGES = (*ALL_STAGES, PREPARE_MEDIA, *INBOX)
 WAITING_TRANSCRIPT = "Transcribing on this Mac"
 NO_TRANSCRIPT = "No transcript is available; transcription approval is required"
 MAX_ATTEMPTS = 6
@@ -69,6 +72,10 @@ CREATE TABLE IF NOT EXISTS local_name_aliases (
 
 class WorkflowError(Exception):
     pass
+
+
+class ModelFailure(WorkflowError):
+    """The model failed or its answer was rejected before publication."""
 
 
 class RecoverableUploadError(WorkflowError):
@@ -196,6 +203,9 @@ def large_files_configured(settings, stage):
 def configured(settings, stage):
     if settings.get("enabled") is not True:
         return False
+    if stage in INBOX:
+        return (bool(settings.get("drive_processing")) and settings.get("drive_key") == "secondary"
+                and configured(settings, INBOX[stage]))
     if stage == PREPARE_MEDIA:
         return (settings.get("type") == "codex_drive" and bool(settings.get("large_files"))
                 and settings.get("text_format") in ("combined_google_doc_v1", "native_template_google_doc_v1")
@@ -235,6 +245,13 @@ def safe_member(directory, name):
     if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
         raise WorkflowError("Missing, empty, or linked session file: " + name)
     return path
+
+
+def _transcript_bytes(path):
+    """Validate and hash the same bounded file even if an input is replaced."""
+    safe_member(path.parent, path.name)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        return handle.read(20_000_001)
 
 
 def optional_speaker_timeline(session, metadata):
@@ -405,7 +422,13 @@ class Queue:
         from quill_workflow.local_naming import relocated_job
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            previous = relocated_job(self, session, config.get("recordings_root", str(Path.home() / "Recordings")))
+            previous = None
+            if (self.state / "cloud").is_dir():
+                from .cloud_review import previous as archived_job
+                safety = processing_safety(Path(session).expanduser())
+                previous = archived_job(self, (safety or {}).get("session_id"))
+            previous = previous or relocated_job(
+                self, session, config.get("recordings_root", str(Path.home() / "Recordings")))
             if previous:
                 self.db.rollback()
                 return previous
@@ -467,6 +490,19 @@ class Queue:
 
     def _enqueue_locked(self, session, config, now=None, binding=None, recording_ready=False):
         now = time.time() if now is None else now
+        from .drive_destinations import new_job
+        setup_issue = None
+        inbox = None
+        try:
+            original = config
+            config = new_job(original)
+            if config.get("archive", {}).get("drive_processing") and config["route"].get("enabled"):
+                from .drive_destinations import OTHER, project
+                inbox = project(original, OTHER)
+        except NeedsConfiguration as error:
+            # A damaged destination map may never fall back to the primary Drive.
+            # Keep the immutable snapshot and local processing available.
+            setup_issue = str(error)
         routing = route_settings(config["route"]) if "route" in config else None
         if routing is not None:
             routing["companies"] = freeze_companies(routing["companies"])
@@ -518,7 +554,18 @@ class Queue:
                 self.require_processing(job)
                 for stage in (ALL_STAGES if routing is not None else STAGES):
                     settings = dict(routing if stage == "route" else config.get(stage, {}))
+                    if stage in ("notes", "route"):
+                        inference.freeze(stage, settings)
                     if stage == "archive":
+                        settings.pop("cloud_retention", None)
+                        settings.pop("cloud_since", None)
+                        if (binding and inbox and not setup_issue and original.get("cloud_retention")
+                                and settings.get("enabled") and config.get("publish", {}).get("enabled")):
+                            from .cloud_review import POLICY, activation, eligible
+                            if eligible(original, metadata) and self.db.execute(
+                                    "SELECT 1 FROM recording_safety_bindings "
+                                    "WHERE job=? AND session_id IS NOT NULL", (job,)).fetchone():
+                                settings.update(cloud_retention=POLICY, cloud_since=activation(original))
                         settings.pop("deferred_transcript_inventory", None)
                         if deferred_inventory and (settings.get("type") != "codex_drive" or settings.get("text_format", "legacy") == "legacy"):
                             settings["deferred_transcript_inventory"] = True
@@ -540,15 +587,27 @@ class Queue:
                             require_verified_account(config, settings)
                         except NeedsConfiguration as error:
                             status, setup_error = "held", str(error)
+                    if setup_issue and stage in ("route", "archive", "publish"):
+                        settings["drive_revision"] = "unverified"
+                        status, setup_error = "held", setup_issue
                     if stage == "archive" and settings.get("deferred_transcript_inventory") and status == "pending":
                         status, setup_error = "held", WAITING_TRANSCRIPT
                     self.db.execute(
                         "INSERT INTO tasks(job,stage,status,settings,error) VALUES (?,?,?,?,?)",
                         (job, stage, status, json.dumps(settings, sort_keys=True), setup_error))
                     if (stage == "archive" and routing and routing.get("enabled") and status == "pending"
+                            and "drive_revision" not in settings
                             and configured(settings, PREPARE_MEDIA)):
                         self.db.execute("INSERT INTO tasks(job,stage,status,settings) VALUES (?,?,?,?)",
                                         (job, PREPARE_MEDIA, "pending", json.dumps(settings, sort_keys=True)))
+                if inbox and not setup_issue:
+                    for name, output in INBOX.items():
+                        private = dict(inbox[output], requires_route=False)
+                        if date_zone is not None:
+                            private["meeting_timezone"] = date_zone
+                        if configured(private, name):
+                            self.db.execute("INSERT INTO tasks(job,stage,status,settings) VALUES (?,?,?,?)",
+                                            (job, name, "pending", json.dumps(private, sort_keys=True)))
                 from quill_workflow.local_naming import enabled, request_naming
                 if enabled(config):
                     request_naming(self, job, config)
@@ -574,16 +633,30 @@ class Queue:
         if not stored:
             raise WorkflowError("Unknown task; release cannot add stages to legacy jobs")
         previous = json.loads(stored["settings"])
+        from .drive_destinations import live
+        if stage in ("archive", "publish", "route", *INBOX):
+            config = live(config, previous)
         if stage == "archive" and previous.get("deferred_transcript_inventory") and self.db.execute(
                 "SELECT 1 FROM recording_handoffs WHERE job=? AND settled=0", (job,)).fetchone():
             raise NeedsConfiguration("This archive waits for its completed transcript inventory")
         settings = dict(config.get(stage, {}))
+        if stage in INBOX:
+            current = config[INBOX[stage]]
+            if not configured(current, stage) or not configured(config["route"], "route"):
+                raise NeedsConfiguration("Re-enable the private Processing connection before resuming")
+            settings = dict(previous, enabled=True)
+        if stage in ("notes", "route"):
+            inference.freeze(stage, settings, previous)
         if stage in ("archive", "publish"):
             # A normal retry/release is not a content-format migration. Preserve
             # the exact frozen presence/value, including absent legacy fields,
             # so old upload inventories and receipts remain resumable after a
             # new default format or timezone is configured for future meetings.
-            for key in ("text_format", "document_timezone", "meeting_timezone", "notes_layout", "template_document_id", "template_sha256", "account_link_id", "deferred_transcript_inventory"):
+            # Enrollment belongs to the first recording handoff. Releasing
+            # a held filing must neither lose it nor enroll a legacy meeting.
+            for key in ("text_format", "document_timezone", "meeting_timezone", "notes_layout",
+                        "template_document_id", "template_sha256", "account_link_id",
+                        "deferred_transcript_inventory", "cloud_retention", "cloud_since"):
                 if key in previous:
                     settings[key] = previous[key]
                 else:
@@ -591,6 +664,9 @@ class Queue:
         frozen_route = self.db.execute("SELECT settings FROM tasks WHERE job=? AND stage='route'", (job,)).fetchone()
         if frozen_route:
             frozen_route = route_settings(json.loads(frozen_route["settings"]))
+            if stage == "notes" and "drive_plan" in frozen_route:
+                # A notes-only release does not choose or change a Drive connection.
+                config = dict(config, route=frozen_route)
             if "route" in config and not preserves_company_map(
                     route_settings(config["route"])["companies"], frozen_route["companies"]):
                 raise NeedsConfiguration("Company folders changed; create an explicit revision and a new routing review")
@@ -614,7 +690,7 @@ class Queue:
         """The normal completion hook settles the original media-only job exactly once."""
         path = session / "transcript.json"
         if path.exists() or path.is_symlink():
-            source = self._verified_transcript(job, path)
+            source = self._verified_transcript(job, path, native_handoff=True)
             self._store_transcript(job, source)
             archive = self.db.execute("SELECT * FROM tasks WHERE job=? AND stage='archive'", (job,)).fetchone()
             if archive and json.loads(archive["settings"]).get("deferred_transcript_inventory") is True:
@@ -680,7 +756,7 @@ class Queue:
             atomic_json(staged / "manifest.json", manifest)
             _rename_exclusive(staged, sealed)
 
-    def _verified_transcript(self, job, transcript_path):
+    def _verified_transcript(self, job, transcript_path, *, native_handoff=False):
         """Pin the transcript bytes to the original captured sources."""
         row = self.db.execute("SELECT session FROM jobs WHERE id=?", (job,)).fetchone()
         if not row:
@@ -691,11 +767,9 @@ class Queue:
         source = Path(transcript_path).expanduser()
         if source.is_symlink() or source.resolve() != (session / "transcript.json").resolve():
             raise WorkflowError("Attach the transcript from this job's original session directory")
-        safe_member(session, "transcript.json")
-        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
-            transcript = handle.read(20_000_001)
+        transcript = _transcript_bytes(session / "transcript.json")
         try:
-            transcript_identity(transcript)
+            transcript_identity(transcript, allow_silence=native_handoff)
         except RoutingError as error:
             raise WorkflowError(str(error)) from error
         snapshot = self.state / "recordings" / job
@@ -755,8 +829,8 @@ class Queue:
         self.reconcile_safety()
 
     def retry_failed(self, job, revision, config):
-        """Explicitly retry one unchanged meeting without releasing any hold."""
-        from quill_workflow.queue_status import retry_revision
+        """Retry unchanged failures and private upload checks without releasing filing approvals."""
+        from quill_workflow.queue_status import can_retry, retry_revision
         self.db.execute("BEGIN IMMEDIATE")
         try:
             tasks = self.tasks(job)
@@ -773,13 +847,16 @@ class Queue:
                 finally:
                     reviews.close()
                 kept_local = review and review["status"] == "skipped"
-            selected = [task for task in tasks if task["status"] in ("failed", "retry") and task["receipt"] is None
-                        and task["stage"] != PREPARE_MEDIA and (not kept_local or task["stage"] == "notes")]
+            selected = [task for task in tasks if can_retry(task) and (not kept_local or task["stage"] == "notes")]
             if not selected:
                 raise WorkflowError("No failed processing matched this meeting")
             for task in selected:
                 stage, frozen = task["stage"], json.loads(task["settings"])
-                current = config.get(stage, {})
+                from .drive_destinations import live
+                resolved = live(config, frozen) if stage != "notes" else config
+                current = resolved.get(INBOX.get(stage, stage), {})
+                if stage in INBOX:
+                    current = dict(current, requires_route=False)
                 if not configured(current, stage) or not configured(frozen, stage):
                     raise NeedsConfiguration("Configure and enable " + stage + " before retrying")
                 # Repairing a connection never silently selects a different
@@ -793,13 +870,13 @@ class Queue:
                 route = next((item for item in tasks if item["stage"] == "route"), None)
                 if route and stage != "notes":
                     frozen_route = route_settings(json.loads(route["settings"]))
-                    if (not configured(config.get("route", {}), "route")
-                            or not preserves_company_map(route_settings(config["route"])["companies"],
+                    if (not configured(resolved.get("route", {}), "route")
+                            or not preserves_company_map(route_settings(resolved["route"])["companies"],
                                                          frozen_route["companies"])):
                         raise NeedsConfiguration("Company routing changed or is disabled; review it before retrying")
                 self.db.execute("UPDATE tasks SET status='pending',attempts=0,next_attempt=0,error=NULL "
-                                "WHERE job=? AND stage=? AND status IN ('failed','retry') AND receipt IS NULL",
-                                (job, stage))
+                                "WHERE job=? AND stage=? AND status=? AND receipt IS NULL",
+                                (job, stage, task["status"]))
             self.db.commit()
         except BaseException:
             self.db.rollback()
@@ -807,30 +884,35 @@ class Queue:
         self.write_status()
         return [task["stage"] for task in selected]
 
-    def run_ready(self, runner, now=None, enabled=None, on_completed=None, *, stages=None):
-        now = time.time() if now is None else now
+    def run_ready(self, runner, now=None, enabled=None, on_completed=None, *, stages=None, progress_event=None):
+        # Freeze eligibility for this pass, but start backoff at failure. A long
+        # upload (or a sleep while it runs) can outlast the entire delay.
+        clock = time.time if now is None else lambda: now
+        cutoff = clock()
         def refresh_enabled():
             current = enabled() if callable(enabled) else enabled
             if current is None:
                 return None
             current = dict(current, prepare_media=current.get("archive") is True and current.get("route") is True)
+            for name, output in INBOX.items():
+                current[name] = current.get(output) is True and current.get("route") is True
             # Hold disabled stages even during retry backoff. Otherwise the
             # worker keeps polling until their old retry deadlines arrive.
             with self.db:
                 self.db.executemany(
                     "UPDATE tasks SET status='held',error='Stage disabled in current configuration' "
                     "WHERE stage=? AND status IN ('pending','retry','safety_held')",
-                    ((stage,) for stage in (*ALL_STAGES, PREPARE_MEDIA) if current.get(stage) is not True))
+                    ((stage,) for stage in QUEUE_STAGES if current.get(stage) is not True))
             return current
 
         refresh_enabled()
         self.reconcile_safety()
-        allowed = tuple(stages) if stages is not None else (*ALL_STAGES, PREPARE_MEDIA)
+        allowed = tuple(stages) if stages is not None else QUEUE_STAGES
         stage_filter = ",".join("?" for _ in allowed)
         rows = self.db.execute(
             f"SELECT * FROM tasks WHERE stage IN ({stage_filter}) AND status IN ('pending','retry') AND next_attempt<=? "
             "ORDER BY CASE stage WHEN 'notes' THEN 0 WHEN 'route' THEN 1 WHEN 'archive' THEN 2 ELSE 3 END,job",
-            (*allowed, now)).fetchall()
+            (*allowed, cutoff)).fetchall()
         processed = 0
         for row in rows:
             row = dict(row)
@@ -865,27 +947,39 @@ class Queue:
             with self.db:
                 changed = self.db.execute(
                     "UPDATE tasks SET status='running',attempts=attempts+1 WHERE job=? AND stage=? "
-                    "AND status IN ('pending','retry') AND (stage NOT IN ('prepare_media','archive','publish') "
+                    "AND status IN ('pending','retry') AND (stage NOT IN ('prepare_media','processing_media','processing_notes','archive','publish') "
                     "OR NOT EXISTS (SELECT 1 FROM tasks other WHERE other.job=tasks.job "
-                    "AND other.stage IN ('prepare_media','archive','publish') AND other.status='running'))",
+                    "AND other.stage IN ('prepare_media','processing_media','processing_notes','archive','publish') AND other.status='running'))",
                     (row["job"], row["stage"])).rowcount
             if not changed:
                 continue
             processed += 1
             # A scoped Retry can reset an unclaimed task while another
             # meeting's connector runs. Use the committed claim's counter.
-            attempt = self.db.execute("SELECT attempts FROM tasks WHERE job=? AND stage=?",
-                                      (row["job"], row["stage"])).fetchone()[0]
+            # A route completed earlier in this pass can have bound a different
+            # verified account since the SELECT that found these pending rows.
+            attempt, row["settings"] = self.db.execute(
+                "SELECT attempts,settings FROM tasks WHERE job=? AND stage=?",
+                (row["job"], row["stage"])).fetchone()
             self.write_status()
+            def issue(error, retrying=False):
+                from .drive_issues import task_error
+                if json.loads(row["settings"]).get("type") == "codex_drive":
+                    return task_error(row["stage"], error, retrying=retrying)
+                return str(error)[:500]
+
             leases = ExitStack()
             try:
                 from .local_deletion import ProcessingBusy, job_lock
-                leases.enter_context(job_lock(self.state, row["job"], shared=row["stage"] in ("notes", "route", PREPARE_MEDIA)))
+                leases.enter_context(job_lock(self.state, row["job"], shared=row["stage"] in ("notes", "route", PREPARE_MEDIA, *INBOX)))
                 self.require_processing(row["job"])
                 receipt = runner(row["stage"], row["job"], json.loads(row["settings"]))
                 if not isinstance(receipt, dict) or receipt.get("job") != row["job"] or receipt.get("stage") != row["stage"]:
                     raise WorkflowError("Connector did not return a matching completion receipt")
                 with self.db:
+                    if row["stage"] == "route":
+                        from .drive_destinations import bind_outputs
+                        bind_outputs(self.db, row["job"], json.loads(row["settings"]), receipt)
                     # Acknowledged external writes must survive a cancellation racing their response.
                     self.db.execute("UPDATE tasks SET status=CASE WHEN status='deleted' THEN 'deleted' ELSE 'succeeded' END,receipt=?,error=NULL "
                                     "WHERE job=? AND stage=?", (json.dumps(receipt), row["job"], row["stage"]))
@@ -895,7 +989,7 @@ class Queue:
                 with self.db:
                     self.db.execute("UPDATE tasks SET status=?,attempts=attempts-1,next_attempt=? "
                                     "WHERE job=? AND stage=? AND status='running'",
-                                    (row["status"], now + 1, row["job"], row["stage"]))
+                                    (row["status"], clock() + 1, row["job"], row["stage"]))
             except ProcessingCancelled:
                 with self.db:
                     self.stop_remaining(row["job"])
@@ -906,17 +1000,17 @@ class Queue:
             except NeedsConfiguration as error:
                 with self.db:
                     self.db.execute("UPDATE tasks SET status='held',error=? WHERE job=? AND stage=? AND status NOT IN ('deleted','cancelled')",
-                                    (str(error), row["job"], row["stage"]))
+                                    (issue(error), row["job"], row["stage"]))
             except Exception as error:
-                recoverable_upload = row["stage"] == "archive" and isinstance(error, RecoverableUploadError)
+                recoverable_upload = row["stage"] in ("archive", "processing_media") and isinstance(error, RecoverableUploadError)
                 failed = attempt >= MAX_ATTEMPTS and not recoverable_upload
                 # Reserved-ID media uploads can outlast an offline period.
                 # Clamp before exponentiation even after arbitrarily many retries.
                 delay = min(3600, 30 * (2 ** min(7, max(0, attempt - 1))))
                 with self.db:
                     self.db.execute("UPDATE tasks SET status=?,next_attempt=?,error=? WHERE job=? AND stage=? AND status NOT IN ('deleted','cancelled')",
-                                    ("failed" if failed else "retry", now + delay,
-                                     str(error)[:500], row["job"], row["stage"]))
+                                    ("failed" if failed else "retry", clock() + delay,
+                                     issue(error, retrying=not failed), row["job"], row["stage"]))
             else:
                 # Completion observers run only after the receipt commits.
                 # A failed optional follow-up must never undo successful
@@ -932,6 +1026,10 @@ class Queue:
                         pass
             finally:
                 leases.close()
+            # A completed route can make filing eligible. Wake the other lane
+            # only after it can acquire the meeting's exclusive filing lease.
+            if progress_event is not None:
+                progress_event.set()
             self.write_status()
         refresh_enabled()
         self.write_status()
@@ -961,16 +1059,22 @@ class Queue:
                                                     "SELECT status,COUNT(*) FROM local_names GROUP BY status"))}))
 
     def dependencies(self, task):
-        dependencies = ["notes"] if task["stage"] in ("publish", "route") else []
+        dependencies = ["notes"] if task["stage"] in ("publish", "route", "processing_notes") else []
         if task["stage"] in ("archive", "publish"):
             settings = json.loads(task["settings"])
             if settings.get("requires_route") is True or self.db.execute(
                     "SELECT 1 FROM tasks WHERE job=? AND stage='route'", (task["job"],)).fetchone():
                 dependencies.append("route")
+            if settings.get("drive_processing"):
+                # A job only enrolls the outputs enabled at capture. A final
+                # folder can never expose a half-written or unverified tree.
+                dependencies += [r[0] for r in self.db.execute(
+                    "SELECT stage FROM tasks WHERE job=? AND stage IN ('processing_media','processing_notes')",
+                    (task["job"],))]
         return dependencies
 
     def has_work(self, *, stages=None):
-        allowed = tuple(stages) if stages is not None else (*ALL_STAGES, PREPARE_MEDIA)
+        allowed = tuple(stages) if stages is not None else QUEUE_STAGES
         stage_filter = ",".join("?" for _ in allowed)
         rows = self.db.execute(
             "SELECT job,stage,status,settings FROM tasks WHERE job IN "
@@ -1058,6 +1162,8 @@ def _render_historical_notes(data, transcript, include_sources=False, *, partici
         if not isinstance(items, list):
             raise WorkflowError(key + " must be an array")
         if items:
+            if key == "next_steps" and any(isinstance(item, dict) and "statement_index" in item for item in items):
+                title = "Suggestions"
             lines.extend(["## " + title, ""])
             for item in items:
                 refs = evidence(item)
@@ -1068,14 +1174,24 @@ def _render_historical_notes(data, transcript, include_sources=False, *, partici
         raise WorkflowError("actions must be an array")
     if actions:
         lines.extend(["## Action items", ""])
-        for item in actions:
+        cited = []
+        if include_sources and any(isinstance(item, dict) and "statement_index" in item for item in actions):
+            from .commitments import line, rows
+            try:
+                cited = rows(data, transcript)
+            except (ValueError, TypeError, KeyError) as error:
+                raise WorkflowError("Invalid action source") from error
+        for index, item in enumerate(actions):
             refs = evidence(item)
             for key in ("owner", "due"):
                 if key not in item or (item[key] is not None and not isinstance(item[key], str)):
                     raise WorkflowError("Action owner and due must be strings or null")
-            lines.append("- [ ] " + item["text"] + " — Owner: " + (item["owner"] or "Unresolved")
-                         + "; due: " + (item["due"] or "Not stated")
-                         + (" (" + refs + ")" if include_sources else ""))
+            if cited:
+                lines.append("- [ ] " + line(cited[index]) + " (" + refs + ")")
+            else:
+                lines.append("- [ ] " + item["text"] + " — Owner: " + (item["owner"] or "Unresolved")
+                             + "; due: " + (item["due"] or "Not stated")
+                             + (" (" + refs + ")" if include_sources else ""))
         lines.append("")
     if not any(data.get(key) for key, _ in sections) and not actions:
         raise WorkflowError("Notes contain no findings")
@@ -1102,7 +1218,10 @@ def render_notes(data, transcript, include_sources=False, *, participants_first=
     # remains available to the native builder's evidence-validation step.
     from quill_workflow.native_template import note_sections
     from quill_workflow.capture_quality import notice
-    sections = note_sections(data)
+    try:
+        sections = note_sections(data, transcript)
+    except ValueError as error:
+        raise WorkflowError(str(error)) from error
 
     def escaped(value):
         return re.sub(r"([\\`*_\[\]()#])", r"\\\1", value)
@@ -1154,6 +1273,7 @@ class ConnectorRunner:
         self.lock_fd = lock_fd
         self.config_path = Path(config_path) if config_path is not None else None
         self.check_worker = check_worker
+        self._suggesting = None
 
     def require_processing(self, job):
         if self.check_worker is not None:
@@ -1184,6 +1304,14 @@ class ConnectorRunner:
                 while True:
                     if job:
                         self.require_processing(job)
+                        if self._suggesting is not None:
+                            decision = self._suggesting.get(job)
+                            if (decision and decision.get("decision_source") == "user"
+                                    and decision.get("status") in ("approved", "skipped")):
+                                # Only the optional suggestion is interrupted. The
+                                # normal source, folder and cancellation checks
+                                # still run after the owned process group exits.
+                                return False
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise WorkflowError("Connector timed out")
@@ -1218,8 +1346,7 @@ class ConnectorRunner:
     def approved_route(self, job, transcript_path, frozen):
         self.require_processing(job)
         # Run before any external action or cached receipt is accepted.
-        read_json(transcript_path)
-        source = transcript_path.read_bytes()
+        source = _transcript_bytes(transcript_path)
         reviews = RoutingReviews(self.state)
         try:
             route = reviews.route(job, source, frozen["companies"])
@@ -1268,22 +1395,34 @@ class ConnectorRunner:
         if stage == "archive" and settings.get("large_files"):
             from quill_workflow.google_drive_auth import GoogleDriveAuth
             from quill_workflow.resumable_drive import ResumableDriveUploader
-            auth = GoogleDriveAuth(settings["large_files"]["credentials_file"])
+            restrictions = {}
+            if "drive_revision" in settings:
+                from .google_drive_auth import FILE_SCOPE
+                restrictions["expected_email"] = verified_account["email"]
+                if settings.get("drive_key") == "secondary":
+                    restrictions["required_scope"] = FILE_SCOPE
+            auth = GoogleDriveAuth(settings["large_files"]["credentials_file"], **restrictions)
             upload_options.update(large_upload=ResumableDriveUploader(auth.access_token),
                                   large_upload_preflight=auth.preflight)
-        return DriveUploader(self.state, transport.invoke, settings["meetings_root_id"],
-                                 guard=guard, account_link_id=settings.get("account_link_id"), **upload_options)
+        uploader = DriveUploader(self.state, transport.invoke, settings["meetings_root_id"],
+                                guard=guard, account_link_id=settings.get("account_link_id"), **upload_options)
+        if settings.get("drive_revision"):
+            uploader.read_session = getattr(transport, "stage_reads", None)
+            if upload_options.get("large_upload"):
+                uploader.upload_auth = auth
+        return uploader
 
     def prepare_media(self, job, settings, recording):
         from .drive_accounts import require_verified_account
         from .drive_upload import UploadNeedsReview
         if self.config_path is None:
             raise NeedsConfiguration("Private upload requires the current Drive configuration")
-        account = require_verified_account(load_config(self.config_path), settings)
+        from .drive_destinations import live
+        account = require_verified_account(live(load_config(self.config_path), settings), settings)
 
         def guard():
             self.require_processing(job)
-            current = load_config(self.config_path)
+            current = live(load_config(self.config_path), settings)
             archive = current.get("archive", {})
             if (current.get("route", {}).get("enabled") is not True or not configured(archive, "archive")
                     or any(archive.get(key) != settings.get(key) for key in (
@@ -1306,14 +1445,18 @@ class ConnectorRunner:
         except UploadNeedsReview as error:
             raise NeedsConfiguration(str(error)) from error
 
-    def run_codex_drive(self, job, stage, settings, source, recording, transcript_path, route):
+    def run_codex_drive(self, job, stage, settings, source, recording, transcript_path, route, *, preparing=False):
         self.require_processing(job)
         # These adapters reuse the notes harness, which imports pipeline helpers.
         from quill_workflow.drive_upload import UploadNeedsReview, UploadRetryable
+        from .drive_destinations import live as account_config, OTHER
         verified_account = None
         if self.config_path is not None:
             from quill_workflow.drive_accounts import require_verified_account
-            verified_account = require_verified_account(load_config(self.config_path), settings)
+            verified_account = require_verified_account(
+                account_config(load_config(self.config_path), settings, None if preparing else route), settings)
+        elif "drive_revision" in settings:
+            raise NeedsConfiguration("Connected Drive filing needs the current verified settings")
 
         initial_company = None
 
@@ -1326,16 +1469,39 @@ class ConnectorRunner:
                 raise NeedsConfiguration("Shared-folder filing requires the current workflow configuration")
             if self.config_path is not None:
                 from quill_workflow.drive_accounts import require_verified_account
-                live_config = load_config(self.config_path)
+                live_config = account_config(load_config(self.config_path), settings, None if preparing else route)
                 current_account = require_verified_account(live_config, settings)
                 if any(current_account[key] != verified_account[key] for key in ("link_id", "profile_id", "email", "meetings_root_id")):
                     raise NeedsConfiguration("Drive account changed during filing. Verify the connection before retrying.")
                 live = live_config.get(stage, {})
+                if "drive_revision" in settings and (live.get("enabled") is not True
+                        or live_config.get("route", {}).get("enabled") is not True
+                        or any(live.get(k) != settings.get(k) for k in (
+                            "account_link_id", "meetings_root_id", "large_files", "template_document_id",
+                            "template_sha256", "drive_key", "drive_processing", "text_format"))):
+                    raise NeedsConfiguration("The approved Drive connection or filing settings changed")
                 if live.get("account_link_id") != settings["account_link_id"]:
                     raise NeedsConfiguration("Drive account changed; the saved upload is on hold")
                 if settings.get("large_files") and (live.get("enabled") is not True
                         or live.get("large_files") != settings["large_files"]):
                     raise NeedsConfiguration("Direct Drive filing was disabled or its connection changed; the saved upload is on hold")
+                if preparing:
+                    if (settings.get("drive_key") != OTHER or not settings.get("drive_revision")
+                            or live.get("drive_processing") != route or "drive_reader_emails" in route):
+                        raise NeedsConfiguration("A private Processing folder must be verified before uploading")
+                    frozen_route = self.task(job, "route")
+                    if (not frozen_route or frozen_route["settings"].get("drive_plan", {}).get("revision")
+                            != settings["drive_revision"]):
+                        raise NeedsConfiguration("The meeting’s Processing folder changed")
+                    if (self.state / "reviews.sqlite3").exists():
+                        reviews = RoutingReviews(self.state)
+                        try:
+                            review = reviews.get(job)
+                            if review and review["status"] == "skipped":
+                                raise NeedsConfiguration("Further uploads were stopped")
+                        finally:
+                            reviews.close()
+                    return None
                 if "drive_folder_path" in route:
                     live_routing = live_config.get("route")
                     destination = "shared folder" if "drive_reader_emails" in route else "subfolder"
@@ -1353,6 +1519,9 @@ class ConnectorRunner:
             if (not current or current["status"] != "succeeded"
                     or current["settings"].get("enabled") is not True):
                 raise NeedsConfiguration("This destination waits for its required company routing review")
+            if "drive_plan" in current["settings"] and (
+                    current["settings"]["drive_plan"].get("revision") != settings.get("drive_revision")):
+                raise NeedsConfiguration("The meeting has no matching Drive account approval")
             current_route, _ = self.approved_route(job, transcript_path, route_settings(current["settings"]))
             if current_route != route:
                 raise NeedsConfiguration("Company routing changed before upload; a new review is required")
@@ -1369,7 +1538,7 @@ class ConnectorRunner:
         payload = None
         if structured_document and stage == "publish" and not notes_path.exists():
             raise NeedsConfiguration("Combined meeting document waits for validated notes")
-        if notes_path.exists() or notes_path.is_symlink():
+        if not (preparing and stage == "archive") and (notes_path.exists() or notes_path.is_symlink()):
             notes = read_json(notes_path)
             if structured_document and stage == "publish" or isinstance(notes, dict) and "meeting_title" in notes:
                 notes_task = self.task(job, "notes")
@@ -1412,7 +1581,7 @@ class ConnectorRunner:
         if native_template and stage == "publish":
             from quill_workflow.native_template import build_bound_payload, build_payload
             try:
-                journal_path = result_dir / "drive-publish.json"
+                journal_path = (result_dir / "processing" if preparing else result_dir) / "drive-publish.json"
                 if journal_path.exists() or journal_path.is_symlink():
                     frozen = read_json(journal_path)
                     if not isinstance(frozen, dict):
@@ -1426,7 +1595,23 @@ class ConnectorRunner:
             source = result_dir
         uploader = self.drive_uploader(job, stage, settings, guard, verified_account)
         try:
-            options = {"meeting_title": display_title}
+            options = {"meeting_title": None if preparing else display_title}
+            if settings.get("drive_key") == OTHER:
+                from .drive_processing import Processing
+                account = account_config(load_config(self.config_path), settings)
+                processor = Processing(self, uploader, job, settings, account, transcript_path)
+                if preparing:
+                    uploader.processing = processor.files
+                elif settings.get("drive_processing"):
+                    uploader.promote = processor.promote
+            elif settings.get("drive_key") == "primary" and settings.get("drive_revision"):
+                from .drive_files import DriveReads
+                from .google_drive_auth import GoogleDriveAuth, DRIVE_SCOPE
+                media = account_config(load_config(self.config_path), settings)["archive"]["large_files"]
+                auth = uploader.upload_auth or GoogleDriveAuth(
+                    media["credentials_file"], expected_email=verified_account["email"])
+                if auth.preflight()["scopes"] == [DRIVE_SCOPE]:
+                    uploader.primary_reads = DriveReads(auth, verified_account["email"], guard)
             if initial_company is not None:
                 options["current_company"] = initial_company
             if date_zone is not None:
@@ -1445,12 +1630,16 @@ class ConnectorRunner:
                                document_text=document["text"])
             return uploader.upload(job, stage, source, route, started, **options)
         except UploadNeedsReview as error:
+            # Preserve typed diagnostics and the hold required for manual review.
+            if isinstance(error, NeedsConfiguration):
+                raise
             raise NeedsConfiguration(str(error)) from error
         except RecoverableUploadError:
-            # Preserve the reserved-ID guarantee for the queue's longer retry
-            # policy; ordinary connector timeouts remain bounded below.
+            # Reserved uploads keep their longer retry policy.
             raise
         except UploadRetryable as error:
+            if isinstance(error, WorkflowError):
+                raise
             raise WorkflowError(str(error)) from error
 
     def run_route(self, job, settings, transcript_path, result_dir, receipt):
@@ -1459,13 +1648,17 @@ class ConnectorRunner:
         if frozen_task is None:
             raise NeedsConfiguration("This job has no frozen company routing stage")
         frozen = route_settings(frozen_task["settings"])
+        if "drive_plan" in frozen:
+            from .drive_destinations import live
+            if self.config_path is None:
+                raise NeedsConfiguration("Connected Drive filing needs the current verified settings")
+            live(load_config(self.config_path), frozen)
         if route_settings(settings)["companies"] != frozen["companies"]:
             raise NeedsConfiguration("Company folders changed; a new routing review is required")
         notes_task = self.task(job, "notes")
         if not notes_task or notes_task["status"] != "succeeded":
             raise NeedsConfiguration("Routing waits for completed meeting notes")
-        read_json(transcript_path)
-        source = transcript_path.read_bytes()
+        source = _transcript_bytes(transcript_path)
         source_hash, _ = transcript_identity(source)
         notes_receipt = read_json(result_dir / "notes-receipt.json")
         if notes_receipt.get("input_sha256") != source_hash:
@@ -1484,13 +1677,27 @@ class ConnectorRunner:
                               "output": str(output), "job": job, "stage": "route",
                               "skill": self.skill, "idempotency_key": receipt["idempotency_key"]}
                     argv = [part.format_map(values) for part in settings["command"]]
+                    if inference.enrolled("route", settings):
+                        argv.append("--prefer-astra")
+                    timeout = min(7200, max(1, int(settings.get("timeout_seconds", 1200))))
                     self.require_processing(job)
-                    self.execute(argv, staging, min(7200, max(1, int(settings.get("timeout_seconds", 1200)))))
+                    try:
+                        self._suggesting = reviews
+                        completed = self.execute(argv, staging, timeout)
+                        suggestion = None if completed is False else read_json(output)
+                    except (WorkflowError, OSError):
+                        # Without a suggestion the frozen folders are still valid
+                        # for a manual choice. Never use a failed command's output.
+                        suggestion = None
+                    finally:
+                        self._suggesting = None
+                    self.require_processing(job)
                     if transcript_path.read_bytes() != source:
                         raise NeedsConfiguration("Transcript changed during routing; an explicit revision is required")
-                    reviews.propose(job, source, frozen["companies"], read_json(output),
+                    reviews.propose(job, source, frozen["companies"], suggestion,
                                     review_required=frozen["review_required"],
-                                    auto_file_explicit_companies=frozen["auto_file_explicit_companies"])
+                                    auto_file_explicit_companies=frozen["auto_file_explicit_companies"],
+                                    allow_manual_fallback=True)
                 except (WorkflowError, RoutingError, OSError, ValueError):
                     self.require_processing(job)
                     if transcript_path.read_bytes() != source:
@@ -1540,6 +1747,19 @@ class ConnectorRunner:
             transcript_path = recording / "transcript.json"
         if stage == PREPARE_MEDIA:
             return dict(receipt, **self.prepare_media(job, settings, recording))
+        if stage in INBOX:
+            output = INBOX[stage]
+            route = settings["drive_processing"]
+            if output == "publish":
+                receipt["input_sha256"] = hashlib.sha256(safe_member(
+                    transcript_path.parent, transcript_path.name).read_bytes()).hexdigest()
+            saved = self.run_codex_drive(job, output, settings, recording, recording,
+                                         transcript_path, route, preparing=True)
+            for name in ("meeting_folder_id", "meeting_folder_name", "folder_id", "verified_at"):
+                receipt[name] = saved[name]
+            receipt["tree_sha256"] = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
+            atomic_json(result_dir / (stage + "-receipt.json"), receipt)
+            return receipt
         if stage == "route":
             return self.run_route(job, settings, transcript_path, result_dir, receipt)
         route = None
@@ -1562,13 +1782,23 @@ class ConnectorRunner:
                 receipt["input_sha256"] = hashlib.sha256(source).hexdigest()
                 receipt["route_sha256"] = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
                 atomic_json(result_dir / "route.json", route)
+            elif transcript_path.exists():
+                # An older connector without a folder review cannot collect an
+                # informed choice. This never holds the private staging upload.
+                data = read_json(transcript_path)
+                if isinstance(data, dict) and ("transcription_failed_sources" in data or "no_speech_detected" in data):
+                    raise NeedsConfiguration("Review the recording before filing an incomplete transcript.")
         if stage == "notes":
             if not transcript_path.exists():
                 raise NeedsConfiguration("No transcript is available; transcription approval is required")
-            transcript = read_json(transcript_path)
-            if not isinstance(transcript, dict) or not transcript.get("segments"):
-                raise WorkflowError("Empty transcript; notes were not generated")
-            receipt["input_sha256"] = hashlib.sha256(transcript_path.read_bytes()).hexdigest()
+            notes_input = _transcript_bytes(transcript_path)
+            try:
+                transcript = decode_transcript(notes_input, allow_silence=True)
+            except RoutingError as error:
+                raise NeedsConfiguration("Check the transcript before generating notes.") from error
+            if not transcript["segments"]:
+                raise NeedsConfiguration("No speech detected. Review the recording before generating notes.")
+            receipt["input_sha256"] = hashlib.sha256(notes_input).hexdigest()
             identity_metadata = read_json(safe_member(recording, "meta.json"), 100_000)
             timeline = optional_speaker_timeline(recording, identity_metadata)
             receipt["speaker_timeline_sha256"] = (hashlib.sha256(json.dumps(
@@ -1641,6 +1871,8 @@ class ConnectorRunner:
             if route:
                 values.update(route=str(result_dir / "route.json"), drive_folder_id=route["drive_folder_id"])
             argv = [part.format_map(values) for part in settings["command"]]
+            if stage == "notes" and inference.enrolled(stage, settings):
+                argv.append("--prefer-astra")
             if (stage == "notes" and self.config_path is not None
                     and str(Path(__file__).with_name("codex_notes.py").resolve()) in argv
                     and (transcript.get("speaker_labels") == "diarized_v1" or identity_metadata.get("meeting_context"))):
@@ -1659,8 +1891,8 @@ class ConnectorRunner:
             self.execute(argv, staging, min(7200, max(1, int(settings.get("timeout_seconds", 1200)))))
             returned = read_json(output)
             if stage == "notes":
-                if hashlib.sha256(transcript_path.read_bytes()).hexdigest() != receipt["input_sha256"]:
-                    raise WorkflowError("Transcript changed during notes review")
+                if _transcript_bytes(transcript_path) != notes_input:
+                    raise NeedsConfiguration("Transcript changed during notes review")
                 current_metadata = read_json(safe_member(recording, "meta.json"), 100_000)
                 if optional_speaker_timeline(recording, current_metadata) != timeline:
                     raise WorkflowError("Speaker timeline changed during notes review")
@@ -1692,7 +1924,7 @@ class ConnectorRunner:
                 notes.mkdir()
                 atomic_json(notes / "notes.json", returned)
                 atomic_json(notes / "provenance.json", receipt)
-                shutil.copyfile(transcript_path, notes / "source-transcript.json")
+                (notes / "source-transcript.json").write_bytes(notes_input)
                 (notes / "notes.md").write_text(markdown, encoding="utf-8")
                 if review is not None:
                     from .transcript_sources import render_reviewed_transcript

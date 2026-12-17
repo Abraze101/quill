@@ -14,6 +14,7 @@ import time
 import uuid
 
 from .recipient_suggestions import MAX_RECIPIENTS, _email
+from .capture_quality import unavailable_track
 
 
 class RoutingError(ValueError):
@@ -199,8 +200,13 @@ def preserves_company_map(current, frozen):
     return True
 
 
-def transcript_identity(transcript):
+def transcript_identity(transcript, *, allow_silence=False):
     """Hash exact source bytes, never a reformatted or model-produced transcript."""
+    decoded = decode_transcript(transcript, allow_silence=allow_silence)
+    return hashlib.sha256(transcript).hexdigest(), len(decoded["segments"])
+
+
+def decode_transcript(transcript, *, allow_silence=False):
     if not isinstance(transcript, bytes) or not 0 < len(transcript) <= 20_000_000:
         raise RoutingError("Pass bounded transcript.json bytes")
     try:
@@ -208,12 +214,23 @@ def transcript_identity(transcript):
     except (ValueError, UnicodeError) as error:
         raise RoutingError("Transcript must be UTF-8 JSON") from error
     segments = decoded.get("segments") if isinstance(decoded, dict) else None
+    if isinstance(decoded, dict):
+        try:
+            unavailable_track(decoded)
+        except ValueError as error:
+            raise RoutingError(str(error)) from error
+        if "no_speech_detected" in decoded:
+            # Settle an explicit native silence result without admitting empty
+            # transcripts to notes, external attachments or filing decisions.
+            if allow_silence and segments == [] and decoded["no_speech_detected"] is True:
+                return decoded
+            raise RoutingError("A no-speech transcript cannot be used as meeting evidence")
     if not isinstance(segments, list) or not segments:
         raise RoutingError("Transcript must contain segments")
     if any(not isinstance(segment, dict) or not isinstance(segment.get("text"), str)
            for segment in segments):
         raise RoutingError("Transcript segments must contain text")
-    return hashlib.sha256(transcript).hexdigest(), len(segments)
+    return decoded
 
 
 def validate_suggestion(suggestion, segment_count):
@@ -449,6 +466,9 @@ class RoutingReviews:
 
     def bind_early_decision(self, job, transcript, companies):
         """Bind a human decision made before transcription once, to the verified input."""
+        if unavailable_track(decode_transcript(transcript)):
+            # Do not ask a classifier to choose from a one-sided transcript.
+            return self.propose(job, transcript, companies, None, allow_manual_fallback=True)
         record = self.get(job)
         if not record or record["transcript_sha256"] is not None:
             return record
@@ -462,19 +482,51 @@ class RoutingReviews:
             return record
 
     def propose(self, job, transcript, companies, suggestion, review_required=True,
-                auto_file_explicit_companies=False):
+                auto_file_explicit_companies=False, *, allow_manual_fallback=False):
         job = _job(job)
         transcript_hash, count = transcript_identity(transcript)
         companies = validate_companies(companies)
         company_hash = _digest(companies)
-        suggestion = validate_suggestion(suggestion, count)
         decoded = json.loads(transcript)
-        validate_explicit_source(suggestion, decoded)
+        missing = unavailable_track(decoded)
+        suggestion_issue = None
+        try:
+            suggestion = validate_suggestion(suggestion, count)
+            validate_explicit_source(suggestion, decoded)
+        except RoutingError:
+            if not allow_manual_fallback:
+                raise
+            suggestion_issue = "invalid_output" if suggestion is not None else "unavailable"
+            suggestion = None
         if type(review_required) is not bool or type(auto_file_explicit_companies) is not bool:
             raise RoutingError("Review policy must be a boolean")
         self.db.execute("BEGIN IMMEDIATE")
         try:
             previous = self.get(job)
+            if missing:
+                # A preselection authorizes the folder, not a one-sided
+                # transcript. Keep it as a hint and require a fresh review.
+                if previous and previous["company_map_sha256"] != company_hash:
+                    raise StaleReviewError("The folder options changed during transcription")
+                if previous and previous["transcript_sha256"] is not None:
+                    if (previous["transcript_sha256"] != transcript_hash
+                            or previous.get("untranscribed_source") != missing):
+                        raise StaleReviewError("The partial transcript changed. Review the recording.")
+                    self.db.commit()
+                    return previous
+                if previous and previous["status"] == "skipped":
+                    previous["untranscribed_source"] = missing
+                    record = self._bind_decision(previous, transcript_hash, company_hash)
+                else:
+                    now = time.time()
+                    record = early_review(job, {"companies": companies})
+                    record.update(status="pending", revision=uuid.uuid4().hex, transcript_sha256=transcript_hash,
+                                  untranscribed_source=missing, created_at=now, updated_at=now)
+                    if previous and previous["status"] == "approved" and previous["decision_source"] == "user":
+                        record["early_company_id"] = previous["approved_route"]["company_id"]
+                    self._save(record)
+                self.db.commit()
+                return record
             if previous and previous["transcript_sha256"] is None:
                 # A user can choose a folder while the model is generating a suggestion.
                 record = self._bind_decision(previous, transcript_hash, company_hash)
@@ -484,16 +536,21 @@ class RoutingReviews:
                 transcript_hash, company_hash)
             # Model retries cannot overrule a human decision or release a held
             # review just because the automatic-approval setting has changed.
-            if same_provenance and (previous["status"] != "pending" or previous["suggestion"] == suggestion):
+            if same_provenance and (previous["status"] != "pending" or suggestion is None
+                                    or previous["suggestion"] == suggestion):
                 self.db.commit()
                 return previous
             now = time.time()
             explicit = (explicit_filing_basis(suggestion, decoded, companies)
-                        if auto_file_explicit_companies else None)
-            automatic = (previous is None and (bool(explicit) if auto_file_explicit_companies else not review_required)
+                        if suggestion is not None and auto_file_explicit_companies else None)
+            # A transcript can suggest a folder, but only the user can choose
+            # to share with its viewers. Apply this to both legacy policies.
+            destination = next((c for c in companies if suggestion and c["id"] == suggestion["company_id"]), None)
+            automatic = (previous is None and destination is not None
+                         and not destination.get("drive_reader_emails")
+                         and (bool(explicit) if auto_file_explicit_companies else not review_required)
                          and suggestion["confidence"] == "high"
-                         and not suggestion["ambiguous"] and bool(suggestion["evidence"])
-                         and suggestion["company_id"] in {company["id"] for company in companies})
+                         and not suggestion["ambiguous"] and bool(suggestion["evidence"]))
             record = {"schema_version": 1, "job": job, "status": "approved" if automatic else "pending",
                       "transcript_sha256": transcript_hash, "company_map_sha256": company_hash,
                       "companies": companies, "suggestion": suggestion, "revision": uuid.uuid4().hex,
@@ -503,6 +560,8 @@ class RoutingReviews:
                       "automatic_basis": explicit if automatic else None,
                       "decision_source": ("automatic_explicit" if explicit else "automatic") if automatic else None,
                       "created_at": previous["created_at"] if previous else now, "updated_at": now}
+            if suggestion_issue:
+                record["suggestion_issue"] = suggestion_issue
             self._save(record)
             self.db.commit()
             return record
@@ -528,7 +587,8 @@ class RoutingReviews:
             duplicate = (record["status"] == status and
                          (skip or record["approved_route"]["company_id"] == company_id))
             accepted_revisions = [record["revision"]]
-            if (record["status"] == "pending" and isinstance(expected_revision, str)
+            if (record["status"] == "pending" and not record.get("untranscribed_source")
+                    and isinstance(expected_revision, str)
                     and expected_revision.startswith("early-")):
                 # A suggestion can arrive while this picker is open. A manual
                 # decision made against the same recording and folder map still applies.
@@ -572,6 +632,9 @@ class RoutingReviews:
             raise StaleReviewError("Transcript or company folders changed; a new review is required")
         if record["status"] != "approved":
             return None
+        missing = unavailable_track(json.loads(transcript))
+        if missing and (record.get("untranscribed_source") != missing or record.get("decision_source") != "user"):
+            raise StaleReviewError("Review the incomplete transcript before filing")
         # Resolve from the caller's validated allowlist; never accept a model's
         # destination or return an unverified folder copied out of a receipt.
         return _route(companies, record["approved_route"]["company_id"])

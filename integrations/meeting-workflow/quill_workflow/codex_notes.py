@@ -21,8 +21,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from quill_workflow.owned_process import stop_process_group
-from quill_workflow.pipeline import WorkflowError, atomic_json, read_json, render_notes
-from quill_workflow.capture_quality import validated_quality
+from quill_workflow.pipeline import ModelFailure, WorkflowError, atomic_json, read_json, render_notes
+from quill_workflow.capture_quality import unavailable_track, validated_quality
 from quill_workflow.transcript_sources import (bind_speaker_review, effective_attributions,
                                                remote_microphone_owner, segment_name, validate_meeting_context)
 
@@ -59,11 +59,17 @@ def _speaker_context(transcript, identity=None):
 def _quality_context(transcript):
     try:
         quality = validated_quality(transcript)
+        failed = unavailable_track(transcript)
     except ValueError as error:
         raise WorkflowError(str(error)) from error
+    partial = {}
+    if failed:
+        partial = {"untranscribed_source": failed,
+                   "transcription_instruction": "One track is unavailable. Do not infer missing speech, decisions "
+                   "or commitments. The exporter adds a warning. Do not repeat it in the notes."}
     if quality is None:
-        return {}
-    return {"capture_quality": quality,
+        return partial
+    return {**partial, "capture_quality": quality,
             "capture_quality_instruction": "Audio capture was incomplete. Use only the supplied segments; "
             "never infer or invent missing speech, decisions, or commitments. Do not infer the duration "
             "or contents of a gap. The exporter adds one fixed capture-quality notice; do not repeat "
@@ -110,18 +116,18 @@ def correction_prompt(skill, transcript, draft, validation_error, context=None, 
 
 def read_candidate(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ANSWER_BYTES:
-        raise WorkflowError("Expected a bounded, regular Codex answer file")
+        raise ModelFailure("Expected a bounded, regular Codex answer file")
     try:
         with path.open("rb") as handle:
             raw = handle.read(MAX_ANSWER_BYTES + 1)
         if len(raw) > MAX_ANSWER_BYTES:
-            raise WorkflowError("Expected a bounded, regular Codex answer file")
+            raise ModelFailure("Expected a bounded, regular Codex answer file")
         return raw.decode("utf-8")
     except (OSError, UnicodeError) as error:
-        raise WorkflowError("Cannot read Codex answer file") from error
+        raise ModelFailure("Cannot read Codex answer file") from error
 
 
-def output_schema():
+def output_schema(*, commitments=False):
     evidence = {"type": "array", "items": {"type": "integer", "minimum": 0},
                 "minItems": 1}
 
@@ -151,6 +157,10 @@ def output_schema():
         "properties": {"subject": {"type": "string", "minLength": 1},
                        "body": {"type": "string", "minLength": 1},
                        "evidence": evidence}}]}
+    if commitments:
+        from quill_workflow.commitments import extend_schema
+        extend_schema(properties)
+        properties["follow_up_draft"] = {"type": "null"}
     properties["speaker_review"] = {
         "type": "object", "additionalProperties": False,
         "required": ["schema_version", "assignments"],
@@ -204,9 +214,7 @@ def child_environment(executable):
     return env
 
 
-def validate_result(data, transcript, require_title=False):
-    attributions = _attributions(transcript, data)
-    microphone_owner = remote_microphone_owner(transcript)
+def validate_result(data, transcript, require_title=False, *, bind_steps=False):
     required = set(SECTIONS) | {"schema_version", "actions", "follow_up_draft"}
     if (not isinstance(data, dict) or not required <= set(data)
             or set(data) - required - {"meeting_title", "speaker_review", "_speaker_identity", "_title_guests"}
@@ -217,8 +225,22 @@ def validate_result(data, transcript, require_title=False):
         if not isinstance(data[key], list):
             raise WorkflowError("Codex notes do not match the required output schema")
         fields = {"text", "evidence", "owner", "due"} if key == "actions" else {"text", "evidence"}
-        if any(not isinstance(item, dict) or set(item) != fields for item in data[key]):
-            raise WorkflowError("Codex notes do not match the required output schema")
+        for item in data[key]:
+            expected = fields
+            if key in ("actions", "next_steps") and (bind_steps or isinstance(item, dict) and "statement_index" in item):
+                expected = fields | {"statement_index"}
+                if key == "actions":
+                    expected.add("owner_basis")
+            if not isinstance(item, dict) or set(item) != expected:
+                raise WorkflowError("Codex notes do not match the required output schema")
+    if bind_steps:
+        from quill_workflow.commitments import bind
+        try:
+            bind(data, transcript)
+        except (AttributeError, TypeError, KeyError, IndexError) as error:
+            raise WorkflowError("Each step needs complete fields and a valid statement_index") from error
+    attributions = _attributions(transcript, data)
+    microphone_owner = remote_microphone_owner(transcript)
     for action in data["actions"]:
         owner = action["owner"]
         if isinstance(owner, str):
@@ -253,13 +275,27 @@ def validate_result(data, transcript, require_title=False):
             raise WorkflowError("Action owner name is absent from its cited transcript evidence; use null")
 
 
-def run(input_path, output_path, skill_path, executable="codex", model=None, timeout=900, context_path=None, speaker_context_path=None, identity_path=None, cancelled=None, owner_names=()):
+def run(input_path, output_path, skill_path, executable="codex", model=None, timeout=900, context_path=None,
+        speaker_context_path=None, identity_path=None, cancelled=None, owner_names=(), *, prefer_astra=False):
+    def generate(cli, selected, budget):
+        return _generate(input_path, output_path, skill_path, cli, selected, budget, context_path,
+                         speaker_context_path, identity_path, cancelled, owner_names,
+                         commitments=prefer_astra)
+
+    if prefer_astra:
+        from quill_workflow.inference import preferred
+        return preferred(generate, executable, model, timeout, output=output_path, cancelled=cancelled)
+    return generate(executable, model, timeout)
+
+
+def _generate(input_path, output_path, skill_path, executable, model, timeout, context_path,
+              speaker_context_path, identity_path, cancelled, owner_names, *, commitments):
     from quill_workflow.processing_lease import child_lease_fds
     if not math.isfinite(timeout) or timeout <= 0:
         raise WorkflowError("Codex timeout must be positive")
     executable = shutil.which(executable)
     if not executable:
-        raise WorkflowError("Codex CLI is not installed; choose its executable path")
+        raise ModelFailure("Codex CLI is not installed; choose its executable path")
     input_path, output_path, skill_path = map(Path, (input_path, output_path, skill_path))
     if output_path.exists() or output_path.is_symlink():
         raise WorkflowError("Notes output already exists; use a new output path for a revision")
@@ -288,7 +324,8 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
         with tempfile.TemporaryDirectory(prefix="quill-speakers-") as temporary:
             report_path = Path(temporary) / "review.json"
             review_speakers(input_path, report_path, executable=executable, model=model,
-                            timeout=min(300, timeout / 2), context_path=speaker_context_path)
+                            timeout=min(300, timeout / 2), context_path=speaker_context_path,
+                            bound_voices=commitments)
             identity["report"] = read_json(report_path, limit=400_000)
     if (skill_path.is_symlink() or not skill_path.is_file()
             or skill_path.stat().st_size > 100_000):
@@ -312,7 +349,7 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
             raise WorkflowError("Notes refresh was cancelled; no output was accepted")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise WorkflowError("Codex notes timed out; no output was accepted")
+            raise ModelFailure("Codex notes timed out; no output was accepted")
         return remaining
 
     with tempfile.TemporaryDirectory(prefix="quill-codex-") as temporary:
@@ -416,11 +453,16 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
                 "task does not make the speaker its owner. Keep null speaker names unidentified unless an "
                 "independent source establishes them. Never assign the recorder's name to remote speech solely "
                 "because it was captured in the same recording.\n")
+        if commitments:
+            from quill_workflow.commitments import INCOMPLETE, INSTRUCTIONS
+            instructions += INSTRUCTIONS
+            if validated_quality(transcript) or unavailable_track(transcript):
+                instructions += INCOMPLETE
         for attempt in range(2):
             # Never leave an old answer at the next invocation's output path.
             directory = Path(temporary) / ("attempt-" + str(attempt + 1))
             directory.mkdir(mode=0o700)
-            atomic_json(directory / "schema.json", output_schema())
+            atomic_json(directory / "schema.json", output_schema(commitments=commitments))
             (directory / "instructions.txt").write_text(instructions, encoding="utf-8")
             (directory / "instructions.txt").chmod(0o600)
             remaining_time()
@@ -430,7 +472,7 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            start_new_session=True, pass_fds=child_lease_fds())
             except OSError as error:
-                raise WorkflowError("Codex CLI could not be started") from error
+                raise ModelFailure("Codex CLI could not be started") from error
             try:
                 try:
                     if cancelled is None:
@@ -445,9 +487,9 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
                                 payload = None
                                 remaining_time()
                 except subprocess.TimeoutExpired as error:
-                    raise WorkflowError("Codex notes timed out; no output was accepted") from error
+                    raise ModelFailure("Codex notes timed out; no output was accepted") from error
                 if process.returncode != 0:
-                    raise WorkflowError("Codex notes exited with status " + str(process.returncode))
+                    raise ModelFailure("Codex notes exited with status " + str(process.returncode))
             finally:
                 stop_process_group(process)
             remaining_time()
@@ -461,6 +503,9 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
                     raise WorkflowError("Model output cannot supply trusted guest names")
                 if isinstance(data, dict) and "_speaker_identity" in data:
                     raise WorkflowError("Model output cannot supply trusted speaker corrections")
+                if commitments and isinstance(data, dict):
+                    # Outbound wording belongs exclusively in the on-demand view.
+                    data["follow_up_draft"] = None
                 if (identity and isinstance(data, dict) and isinstance(data.get("speaker_review"), dict)
                         and data["speaker_review"].get("assignments")):
                     raise WorkflowError("Use the supplied focused review; leave legacy assignments empty")
@@ -468,13 +513,13 @@ def run(input_path, output_path, skill_path, executable="codex", model=None, tim
                 if identity:
                     from quill_workflow.speaker_identity import attach
                     data = attach(data, transcript, identity)
-                validate_result(data, transcript, require_title=True)
+                validate_result(data, transcript, require_title=True, bind_steps=commitments)
                 from quill_workflow.title_participants import bind_title_guests
                 data = bind_title_guests(data, transcript, identity_context, context, owner_names=owner_names)
             except (WorkflowError, ValueError) as error:
                 diagnostic = " ".join(str(error).split())[:500]
                 if attempt == 1:
-                    raise WorkflowError("Codex notes failed validation after one correction: "
+                    raise ModelFailure("Codex notes failed validation after one correction: "
                                         + diagnostic) from error
                 prompt = correction_prompt(skill, transcript, raw, diagnostic, context, identity)
                 if identity:
@@ -495,6 +540,7 @@ def main(argv=None):
     parser.add_argument("--skill", required=True)
     parser.add_argument("--codex", default="codex", help="Path to the authenticated Codex CLI")
     parser.add_argument("--model", help="Model override; otherwise use the CLI default")
+    parser.add_argument("--prefer-astra", action="store_true", help="Use the new-job transcript profile")
     parser.add_argument("--speaker-context", help="Invitation and confirmed identity candidates")
     parser.add_argument("--speaker-identity", help="Previously validated speaker review and corrections")
     parser.add_argument("--title-owner-name", action="append", default=[],
@@ -510,7 +556,7 @@ def main(argv=None):
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
         run(args.input, args.output, args.skill, args.codex, args.model, args.timeout, args.context, args.speaker_context, args.speaker_identity,
-            owner_names=args.title_owner_name)
+            owner_names=args.title_owner_name, prefer_astra=args.prefer_astra)
     except (WorkflowError, OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1

@@ -26,6 +26,7 @@ AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 ABOUT_URI = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)"
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+FILE_SCOPE = DRIVE_SCOPE + ".file"
 MAX_JSON_BYTES = 64 * 1024
 
 
@@ -116,13 +117,13 @@ def _validate_credentials(data):
     if data.get("type") != "authorized_user" or data.get("token_uri", TOKEN_URI) != TOKEN_URI:
         raise DriveAuthNeedsConfiguration("Expected Quill's Google authorized-user credentials")
     scopes = data.get("scopes")
-    if scopes != [DRIVE_SCOPE]:
+    if scopes not in ([DRIVE_SCOPE], [FILE_SCOPE]):
         raise DriveAuthNeedsConfiguration("Quill large-file access needs the approved Google Drive scope")
     return {"type": "authorized_user", "token_uri": TOKEN_URI,
             "client_id": _text(data.get("client_id"), "client ID", 1024),
             "client_secret": _text(data.get("client_secret"), "client secret"),
             "refresh_token": _text(data.get("refresh_token"), "refresh token"),
-            "account_email": _email(data.get("account_email")), "scopes": [DRIVE_SCOPE]}
+            "account_email": _email(data.get("account_email")), "scopes": list(scopes)}
 
 
 def _validate_client(data):
@@ -137,7 +138,7 @@ def _validate_client(data):
             "client_secret": _text(client.get("client_secret"), "client secret")}
 
 
-def _token(result):
+def _token(result, required_scope=DRIVE_SCOPE):
     if (not isinstance(result, dict) or not isinstance(result.get("token_type", "Bearer"), str)
             or result.get("token_type", "Bearer").lower() != "bearer"):
         raise DriveAuthNeedsConfiguration("Google returned an invalid access token")
@@ -147,7 +148,10 @@ def _token(result):
             or not math.isfinite(expires) or not 0 < expires <= 7 * 24 * 3600):
         raise DriveAuthNeedsConfiguration("Google returned an invalid token expiry")
     scope = result.get("scope")
-    if scope is not None and (not isinstance(scope, str) or DRIVE_SCOPE not in scope.split()):
+    if required_scope == FILE_SCOPE and scope is not None and (
+            not isinstance(scope, str) or set(scope.split()) != {FILE_SCOPE}):
+        raise DriveAuthNeedsConfiguration("Expected only the per-file Google Drive permission")
+    if scope is not None and (not isinstance(scope, str) or required_scope not in scope.split()):
         raise DriveAuthNeedsConfiguration("Google Drive access was not granted")
     return token, expires
 
@@ -158,29 +162,47 @@ def _post_token(request, values):
 
 
 class GoogleDriveAuth:
-    def __init__(self, credentials_path, *, request=None, clock=time.time):
+    def __init__(self, credentials_path, *, request=None, clock=time.time, required_scope=None, expected_email=None):
         self.credentials_path = Path(credentials_path).expanduser()
+        self.required_scope, self.expected_email = required_scope, expected_email
         self.request = request or _json_request
         self.clock = clock
         self._cached = None
         self._expires = 0
         self._identity = None
 
+    def _credentials(self):
+        data, identity = _read_json(self.credentials_path, private=True)
+        credentials = _validate_credentials(data)
+        if ((self.required_scope and credentials["scopes"] != [self.required_scope])
+                or (self.expected_email and credentials["account_email"].casefold() != self.expected_email.casefold())):
+            raise DriveAuthNeedsConfiguration("Drive upload identity or permissions changed. Check this connection.")
+        return credentials, identity
+
     def preflight(self):
         """Validate only local setup before folder writes; never authenticate."""
-        data, _ = _read_json(self.credentials_path, private=True)
-        credentials = _validate_credentials(data)
+        credentials, _ = self._credentials()
         return {"email": credentials["account_email"],
                 **{key: credentials[key] for key in ("scopes", "client_id")}}
 
+    def verify_owner(self):
+        """Check the actual upload identity over Google's fixed About endpoint."""
+        before = self.preflight()
+        result = self.request("GET", ABOUT_URI, None, {
+            "Authorization": "Bearer " + self.access_token(), "Accept": "application/json"})
+        user = result.get("user") if isinstance(result, dict) else None
+        email = _email(user.get("emailAddress") if isinstance(user, dict) else None)
+        if self.preflight() != before or before["email"].casefold() != email.casefold():
+            raise DriveAuthNeedsConfiguration("The recording uploader uses a different Google account.")
+        return before
+
     def access_token(self):
-        data, identity = _read_json(self.credentials_path, private=True)
-        credentials = _validate_credentials(data)
+        credentials, identity = self._credentials()
         if self._cached is not None and self._identity == identity and self.clock() < self._expires:
             return self._cached
         result = _post_token(self.request, {"grant_type": "refresh_token",
                             **{key: credentials[key] for key in ("client_id", "client_secret", "refresh_token")}})
-        token, expires = _token(result)
+        token, expires = _token(result, credentials["scopes"][0])
         # Reject a refresh whose credential file was replaced while in flight.
         _, current_identity = _read_json(self.credentials_path, private=True)
         if current_identity != identity:
@@ -236,8 +258,13 @@ class _LoopbackReceiver:
                         receiver.error = error
                 body = ("Google approval received. Return to Quill setup to confirm the connection." if valid else
                         "Quill could not accept this authorization response. Return to setup.").encode()
+                if valid:
+                    # Drop the single-use OAuth code from the browser's visible history entry.
+                    body = (b'<!doctype html><meta charset="utf-8"><title>Quill</title>'
+                            b'<script>history.replaceState(null, "", "/connected")</script><p>' + body + b'</p>')
                 self.send_response(200 if valid else 400)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Type", ("text/html" if valid else "text/plain") + "; charset=utf-8")
+                self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; frame-ancestors 'none'")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
@@ -327,17 +354,19 @@ def _save_credentials(path, data, *, replace_account=False, expected_identity=No
 
 
 def authorize(client_path, credentials_path, *, replace_account=False, expected_email=None,
-              timeout=300, request=None, announce=print, receiver_factory=None):
+              timeout=300, request=None, announce=print, receiver_factory=None, per_file=False):
     """Explicit setup only. Prints an approval URL, never opens a browser."""
     client, _ = _read_json(client_path, private=False)
     client = _validate_client(client)
     path = Path(credentials_path).expanduser()
     if not path.is_absolute():
         raise DriveAuthNeedsConfiguration("Use an absolute path for Quill's credentials")
+    scope = FILE_SCOPE if per_file else DRIVE_SCOPE
     previous_identity = None
     if path.exists() or path.is_symlink():
         previous, previous_identity = _read_json(path, private=True)
-        _validate_credentials(previous)
+        if _validate_credentials(previous)["scopes"] != [scope]:
+            raise DriveAuthNeedsConfiguration("Use a separate credentials file for this permission")
     if expected_email is not None:
         expected_email = _email(expected_email)
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 1 <= timeout <= 1800:
@@ -349,21 +378,27 @@ def authorize(client_path, credentials_path, *, replace_account=False, expected_
     receiver = (receiver_factory or _LoopbackReceiver)(state, timeout)
     try:
         parameters = {"client_id": client["client_id"], "redirect_uri": receiver.redirect_uri,
-                      "response_type": "code", "scope": DRIVE_SCOPE, "state": state,
+                      "response_type": "code", "scope": scope, "state": state,
                       "code_challenge": challenge, "code_challenge_method": "S256",
                       "access_type": "offline", "prompt": "consent select_account"}
         if expected_email:
             parameters["login_hint"] = expected_email
-        announce("This setup requests Google Drive access to read, create, modify and delete all Drive files. "
-                 "When recording uploads are enabled, Quill can transfer recording data to a private upload session "
-                 "while you choose a folder. It finishes filing in the approved folder, where the recording inherits access. "
-                 "The uploader does not share or delete files. No model API is involved.")
+        if per_file:
+            announce("Connect the recording uploader. Quill can manage files it creates or you select for it. "
+                     "Use the same account as the private Processing folder.")
+        else:
+            announce("This setup requests Google Drive access to read, create, modify and delete all Drive files. "
+                     "When recording uploads are enabled, Quill can transfer recording data to a private upload session "
+                     "while you choose a folder. It finishes filing in the approved folder, where the recording inherits access. "
+                     "The uploader does not share or delete files. No model API is involved.")
         announce("Open this Google approval URL in your browser and select the same account as your connected Drive:")
         announce(AUTH_URI + "?" + urllib.parse.urlencode(parameters))
         code = receiver.wait()
         result = _post_token(request, {"grant_type": "authorization_code", "code": code,
                              "redirect_uri": receiver.redirect_uri, "code_verifier": verifier, **client})
-        token, _ = _token(result)
+        if per_file and not result.get("scope"):
+            raise DriveAuthNeedsConfiguration("Google did not confirm the per-file permission")
+        token, _ = _token(result, scope)
         refresh = _text(result.get("refresh_token"), "refresh token")
         about = request("GET", ABOUT_URI, None, {"Authorization": "Bearer " + token, "Accept": "application/json"})
         user = about.get("user") if isinstance(about, dict) else None
@@ -371,8 +406,8 @@ def authorize(client_path, credentials_path, *, replace_account=False, expected_
         if expected_email and account.casefold() != expected_email.casefold():
             raise DriveAuthNeedsConfiguration("The selected Google account does not match --account; nothing was saved")
         data = {"type": "authorized_user", "token_uri": TOKEN_URI, **client, "refresh_token": refresh,
-                "account_email": account, "scopes": [DRIVE_SCOPE]}
+                "account_email": account, "scopes": [scope]}
         _save_credentials(path, data, replace_account=replace_account, expected_identity=previous_identity)
-        return {"account_email": account, "credentials_path": str(path), "scopes": [DRIVE_SCOPE]}
+        return {"account_email": account, "credentials_path": str(path), "scopes": [scope]}
     finally:
         receiver.close()

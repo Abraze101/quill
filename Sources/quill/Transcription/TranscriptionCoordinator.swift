@@ -221,10 +221,10 @@ actor TranscriptionCoordinator {
                                                   registeredWaiting: work.completion != nil) else { continue }
             do {
                 reservation = try Reservation(session: dir, sessionID: RecordingReviewGate.read(session: dir)?.sessionID, lease: lease)
-                try await transcribeUntilCancelled(dir)
+                let result = try await transcribeUntilCancelled(dir)
                 try RecordingReviewGate.requireProcessingAllowed(session: dir)
                 if lastFailure == dir { lastFailure = nil }
-                notifyUser(title: "quill — transcript ready", body: dir.lastPathComponent)
+                notifyUser(title: result.rawValue, body: dir.lastPathComponent)
                 runHook(completion: activeCompletion, for: dir)
             } catch is CancellationError {
                 // A user cancellation or removal stops this session only. Keep the
@@ -254,8 +254,15 @@ actor TranscriptionCoordinator {
         drainIfIdle()
     }
 
-    private func transcribeUntilCancelled(_ dir: URL) async throws {
-        try await withThrowingTaskGroup(of: Void.self) { group in
+    private enum TranscriptResult: String, Sendable {
+        case ready = "quill — transcript ready"
+        case partial = "Quill — only one audio track was transcribed"
+        case silent = "Quill — no speech detected"
+    }
+    private enum TrackError: Error { case noUsableTranscript }
+
+    private func transcribeUntilCancelled(_ dir: URL) async throws -> TranscriptResult {
+        try await withThrowingTaskGroup(of: TranscriptResult.self) { group in
             group.addTask { try await self.transcribe(dir) }
             group.addTask {
                 while true {
@@ -270,11 +277,12 @@ actor TranscriptionCoordinator {
             defer { group.cancelAll() }
             // Scope exit waits for both children. A model which takes time to
             // observe cancellation cannot keep writing after the lease ends.
-            try await group.next()
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
         }
     }
 
-    private func transcribe(_ dir: URL) async throws {
+    private func transcribe(_ dir: URL) async throws -> TranscriptResult {
         try Task.checkCancellation()
         try RecordingReviewGate.requireProcessingAllowed(session: dir)
         let meta = try SessionMeta.read(from: dir)
@@ -286,25 +294,35 @@ actor TranscriptionCoordinator {
         var merged: [Transcript.Segment] = []
         var speakers: [String: Transcript.Speaker] = [:]
         var speakerStatuses: [String: String] = [:]
+        var failedSources: [String] = []
         for track in meta.tracks {
             try Task.checkCancellation()
             try RecordingReviewGate.requireProcessingAllowed(session: dir)
             let audio = dir.appendingPathComponent(track.file)
             if meta.speakerIdentificationRequested { speakerStatuses[track.source] = "unavailable" }
             guard FileManager.default.fileExists(atPath: audio.path) else {
+                failedSources.append(track.source)
                 log(dir, "skipping missing track \(track.file)")
                 continue
             }
             log(dir, "transcribing \(track.file) (\(engine.name))")
-            // One bad track (empty, truncated) shouldn't cost us the other's
-            // transcript — log it and keep going.
-            let segments: [TranscriptSegment]
-            do {
-                segments = try await engine.transcribe(audio, identifySpeakers: meta.speakerIdentificationRequested)
-            } catch {
+            // Retry just this track once, before publishing either output.
+            // A successful empty result means silence, never a reason to retry.
+            var result: [TranscriptSegment]?
+            for attempt in 1...2 {
                 try Task.checkCancellation()
                 try RecordingReviewGate.requireProcessingAllowed(session: dir)
-                log(dir, "skipping \(track.file): \(error)")
+                do {
+                    result = try await engine.transcribe(audio, identifySpeakers: meta.speakerIdentificationRequested)
+                    break
+                } catch {
+                    try Task.checkCancellation()
+                    try RecordingReviewGate.requireProcessingAllowed(session: dir)
+                    log(dir, "transcription attempt \(attempt) failed for \(track.file): \(error)")
+                }
+            }
+            guard let segments = result else {
+                failedSources.append(track.source)
                 continue
             }
             try Task.checkCancellation()
@@ -339,6 +357,13 @@ actor TranscriptionCoordinator {
                     source: meta.speakerIdentificationRequested ? track.source : nil))
             }
         }
+        // An empty result after a read error is not evidence of silence. Keep
+        // the canonical completion marker absent so normal retry is possible.
+        let hasSpeech = merged.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !meta.tracks.isEmpty, hasSpeech || failedSources.isEmpty else {
+            throw TrackError.noUsableTranscript
+        }
+        if !hasSpeech { merged = [] }
         merged.sort { $0.start_ms < $1.start_ms }
 
         let names = SpeakerIdentityNames.names(in: merged.map {
@@ -367,12 +392,16 @@ actor TranscriptionCoordinator {
             speaker_name_policy: meta.speakerIdentificationRequested ? SpeakerIdentityNames.Policy.explicitIntroV3.rawValue : nil,
             speaker_identification: identification,
             remote_microphone_owner: meta.remoteMicrophoneOwner,
-            capture_quality: meta.captureQuality
+            capture_quality: meta.captureQuality,
+            transcription_failed_sources: failedSources.isEmpty ? nil : failedSources,
+            no_speech_detected: hasSpeech ? nil : true
         )
         try Task.checkCancellation()
         try RecordingReviewGate.requireProcessingAllowed(session: dir)
         try transcript.write(to: dir)
         log(dir, "done — \(merged.count) segments")
+        if !hasSpeech { return .silent }
+        return failedSources.isEmpty ? .ready : .partial
     }
 
     private func preparedEngine() async throws -> TranscriptionEngine {
@@ -591,6 +620,8 @@ private struct Transcript: Codable {
     var speaker_identification: Identification? = nil
     var remote_microphone_owner: String? = nil
     var capture_quality: CaptureQuality? = nil
+    var transcription_failed_sources: [String]? = nil
+    var no_speech_detected: Bool? = nil
 
     /// Publish readable text before the canonical completion marker. If the
     /// Markdown write fails, recovery must still see an unfinished session.
@@ -628,6 +659,12 @@ private struct Transcript: Codable {
         }
         var lines = ["# \(title)", "", "engine: \(engine) (\(model))", "", notice, ""]
         if capture_quality != nil { lines += [CaptureQuality.notice, ""] }
+        if let source = transcription_failed_sources?.first {
+            let track = source == "mic" ? "microphone" : "system audio"
+            lines += ["Quill could not transcribe the \(track) track. The transcript and notes may be incomplete.", ""]
+        } else if segments.isEmpty {
+            lines += ["Quill detected no speech.", ""]
+        }
         if let identification = speaker_identification, identification.status != "completed" {
             let detail = owner == nil ? " Unidentified speech remains labeled by audio source." : ""
             lines += ["Speaker detection \(identification.status).\(detail)", ""]

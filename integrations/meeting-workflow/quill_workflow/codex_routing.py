@@ -19,7 +19,7 @@ if __package__ in (None, ""):
 
 from quill_workflow.codex_notes import command, child_environment, stop_process_group
 from quill_workflow.processing_lease import child_lease_fds
-from quill_workflow.pipeline import WorkflowError, atomic_json, read_json
+from quill_workflow.pipeline import ModelFailure, WorkflowError, atomic_json, read_json
 from quill_workflow.routing import (RoutingError, validate_companies, validate_explicit_source,
                                     validate_suggestion)
 
@@ -60,7 +60,9 @@ ownership is unclear, or descriptions and explicit context cannot
 support the distinction, use company_id null, confidence low, ambiguous true,
 and explain the missing or conflicting evidence. Otherwise use only a supplied
 company ID, confidence high or medium, ambiguous false, and cite the supporting
-zero-based transcript segment indices. A selected company requires evidence.
+zero-based transcript segment indices. Each row in transcript.segments follows
+transcript.segment_fields. Cite the supplied segment_index and use its text for
+any verbatim quote. A selected company requires evidence.
 Confidence high means direct, unambiguous organizational context; medium means
 supporting context leaves some uncertainty requiring review. Never return folder
 IDs, recipients, a new company, or invented facts. Evidence indices in an
@@ -91,6 +93,14 @@ def company_context(companies):
     # Destination IDs never enter the model prompt.
     return [{key: company[key] for key in ("id", "name", "description", "aliases") if key in company}
             for company in companies]
+
+
+def routing_transcript(transcript):
+    # Keep the full conversation and its speaker and capture context. Segment
+    # timing and repeated field names add no evidence for a folder choice.
+    return dict(transcript, segment_fields=["segment_index", "speaker", "source", "text"],
+                segments=[[index, segment.get("speaker"), segment.get("source"), segment["text"]]
+                          for index, segment in enumerate(transcript["segments"])])
 
 
 def output_schema(companies):
@@ -141,12 +151,17 @@ def save_result(output_path, data):
             raise WorkflowError("Routing output already exists; use a new output path for a revision") from error
 
 
-def run(input_path, companies_path, output_path, executable="codex", model=None, timeout=900):
+def run(input_path, companies_path, output_path, executable="codex", model=None, timeout=900, *, prefer_astra=False):
+    if prefer_astra:
+        from quill_workflow.inference import preferred
+        return preferred(lambda cli, selected, budget: run(
+            input_path, companies_path, output_path, cli, selected, budget),
+            executable, model, timeout, output=output_path)
     if not math.isfinite(timeout) or timeout <= 0:
         raise WorkflowError("Codex timeout must be positive")
     executable = shutil.which(executable)
     if not executable:
-        raise WorkflowError("Codex CLI is not installed; choose its executable path")
+        raise ModelFailure("Codex CLI is not installed; choose its executable path")
     input_path, companies_path, output_path = map(Path, (input_path, companies_path, output_path))
     if output_path.exists() or output_path.is_symlink():
         raise WorkflowError("Routing output already exists; use a new output path for a revision")
@@ -158,8 +173,8 @@ def run(input_path, companies_path, output_path, executable="codex", model=None,
     companies = company_context(read_json(companies_path, limit=500_000))
     prompt = json.dumps({"task": "Suggest a supplied filing category for this one completed meeting. "
                         "Return only the required JSON; abstain when ownership is uncertain.",
-                        "companies": companies, "transcript": transcript},
-                        ensure_ascii=False, allow_nan=False)
+                        "companies": companies, "transcript": routing_transcript(transcript)},
+                        ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     output_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix="quill-codex-routing-") as temporary:
         directory = Path(temporary)
@@ -173,16 +188,19 @@ def run(input_path, companies_path, output_path, executable="codex", model=None,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True, pass_fds=child_lease_fds())
         except OSError as error:
-            raise WorkflowError("Codex CLI could not be started") from error
+            raise ModelFailure("Codex CLI could not be started") from error
         try:
             try:
                 process.communicate(prompt.encode("utf-8"), timeout=timeout)
             except subprocess.TimeoutExpired as error:
-                raise WorkflowError("Codex routing timed out; no output was accepted") from error
+                raise ModelFailure("Codex routing timed out; no output was accepted") from error
             if process.returncode != 0:
-                raise WorkflowError("Codex routing exited with status " + str(process.returncode))
-            result = read_json(directory / "answer.json", limit=100_000)
-            validate_result(result, transcript, companies)
+                raise ModelFailure("Codex routing exited with status " + str(process.returncode))
+            try:
+                result = read_json(directory / "answer.json", limit=100_000)
+                validate_result(result, transcript, companies)
+            except WorkflowError as error:
+                raise ModelFailure(str(error)) from error
             save_result(output_path, result)
         finally:
             stop_process_group(process)
@@ -196,6 +214,7 @@ def main(argv=None):
     parser.add_argument("--output", required=True)
     parser.add_argument("--codex", default="codex", help="Path to the authenticated Codex CLI")
     parser.add_argument("--model", help="Optional override; otherwise use the CLI default")
+    parser.add_argument("--prefer-astra", action="store_true", help="Use the new-job transcript profile")
     parser.add_argument("--timeout", type=float, default=900)
     args = parser.parse_args(argv)
 
@@ -204,7 +223,8 @@ def main(argv=None):
 
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        run(args.input, args.companies, args.output, args.codex, args.model, args.timeout)
+        run(args.input, args.companies, args.output, args.codex, args.model, args.timeout,
+            prefer_astra=args.prefer_astra)
     except (WorkflowError, OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1

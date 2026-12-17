@@ -1,4 +1,4 @@
-"""One exact Drive operation through Codex's authenticated app-server.
+"""Exact Drive operations through Codex's authenticated app-server.
 
 The caller owns authorization, destinations, and retry reconciliation. This
 transport sends reads and folder creation directly on an ephemeral thread. File
@@ -21,11 +21,15 @@ import time
 
 from quill_workflow.codex_notes import child_environment, stop_process_group
 from quill_workflow.processing_lease import child_lease_fds
+from quill_workflow.drive_issues import response_reason, tag
 
 CONNECTOR = "connector_5f3c8c41a1e54ad7a76272c89e2554fa"
 WRITE_TOOLS = frozenset(("create_folder", "upload_file", "import_document",
-                         "copy_file", "batch_update_document"))
-TOOLS = frozenset(("get_profile", "get_file_metadata", "get_document", "search", "list_folder")) | WRITE_TOOLS
+                         "copy_file", "batch_update_document", "update_file"))
+# This mutation has its own typed entry point. It isn't a general filing tool.
+_CLEANUP_TOOL = "trash_file"
+STAGE_READS = frozenset(("get_file_metadata", "get_document", "search", "list_folder"))
+TOOLS = STAGE_READS | WRITE_TOOLS | {"get_profile"}
 DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "shell_snapshot", "hooks", "browser_use",
     "browser_use_external", "in_app_browser", "computer_use", "image_generation",
@@ -165,6 +169,7 @@ def validate_arguments(tool_name, arguments, *, account_link_id=None):
         "upload_file": {"file_uri", "file_name", "mime_type", "parent_folder_id"},
         "import_document": {"source_file", "title", "parent_folder_id", "upload_mode"},
         "copy_file": {"url", "new_title", "parent_folder"},
+        "update_file": {"fileId", "name", "removeParents", "addParents"},
         "batch_update_document": {"document_id", "requests", "write_control"},
     }[tool_name] | {"link_id"}
     required = {
@@ -177,6 +182,7 @@ def validate_arguments(tool_name, arguments, *, account_link_id=None):
         "upload_file": {"file_uri", "file_name", "mime_type", "parent_folder_id"},
         "import_document": {"source_file", "title", "parent_folder_id", "upload_mode"},
         "copy_file": {"url", "new_title", "parent_folder"},
+        "update_file": {"fileId", "name", "removeParents", "addParents"},
         "batch_update_document": {"document_id", "requests", "write_control"},
     }[tool_name]
     if set(arguments) - allowed or not required <= set(arguments):
@@ -213,6 +219,21 @@ def validate_arguments(tool_name, arguments, *, account_link_id=None):
         match = re.fullmatch(r"https://drive\.google\.com/drive/folders/([A-Za-z0-9_-]+)", arguments["url"])
         if not match or match.group(1) == "root":
             raise DriveProtocolError("Use an explicit official Google Drive folder URL")
+    if tool_name == "update_file":
+        # This is solely a metadata move of a verified meeting tree. No
+        # replacement bytes, alternate URLs, additional parents or grants.
+        ids = [arguments[k] for k in ("fileId", "addParents", "removeParents")]
+        name = arguments["name"]
+        if (not account_link_id or len(set(ids)) != 3
+                or not all(re.fullmatch(r"[a-zA-Z0-9_-]{10,200}", x) for x in ids)):
+            raise DriveProtocolError("A folder move requires the exact meeting and two distinct parents")
+        # _folder_name uses a literal M/D/YY in Drive, sometimes followed
+        # by a job ID. Slashes in the title itself are still forbidden.
+        dated = re.fullmatch(r"[^/]+ - (?:[1-9]|1[0-2])/(?:[1-9]|[12][0-9]|3[01])/[0-9]{2}"
+                             r"(?: - [A-Za-z0-9_-]+)?", name)
+        if (len(name.encode("utf-8")) > 200 or not name.isprintable()
+                or name.strip() != name or ("/" in name and not dated) or "\\" in name):
+            raise DriveProtocolError("Use a valid Quill meeting folder name")
     if tool_name == "copy_file" and not re.fullmatch(
             r"https://docs\.google\.com/document/d/[A-Za-z0-9_-]{10,200}/edit", arguments["url"]):
         raise DriveProtocolError("Copy an explicit native Google Docs template URL")
@@ -243,7 +264,7 @@ def validate_arguments(tool_name, arguments, *, account_link_id=None):
 
 def command(executable, directory, tool_name, model=None):
     """Build only process-scoped settings; model is ignored for compatibility."""
-    if not isinstance(tool_name, str) or tool_name not in TOOLS:
+    if not isinstance(tool_name, str) or tool_name not in TOOLS | {_CLEANUP_TOOL}:
         raise DriveProtocolError("Unsupported Drive operation")
     directory = Path(directory)
     argv = [str(executable), "app-server", "--stdio"]
@@ -267,7 +288,7 @@ def command(executable, directory, tool_name, model=None):
         # The deterministic uploader calls writes only after a saved user
         # approval. Carry that into this process for this one method only.
         f"apps.{CONNECTOR}.tools.{tool_name}.approval_mode":
-            '"approve"' if tool_name in WRITE_TOOLS else '"auto"',
+            '"approve"' if tool_name in WRITE_TOOLS | {_CLEANUP_TOOL} else '"auto"',
     }
     # Keep code_mode_host at its installed default. This CLI can require the
     # host while initializing tools even when no model turn is started.
@@ -285,7 +306,13 @@ def _native_result(result, tool, arguments):
     if any(type(value) is not bool for value in markers):
         raise DriveProtocolError("The Google Drive connector returned an invalid error marker")
     if any(markers):
-        raise DriveOperationError("The Google Drive connector reported failure")
+        code = response_reason(result.get("structuredContent"))
+        error = tag(DriveOperationError("The Google Drive connector reported failure"), code, tool)
+        # Only a structured, temporary transport failure can retry a fresh Doc
+        # read. Unknown errors are eligible only on an already-used reader.
+        error.unconfirmed_doc_read = tool == "get_document" and code is None
+        error.temporary_doc_read = tool == "get_document" and code in {"offline", "timeout"}
+        raise error
     native = result.get("structuredContent")
     if not isinstance(native, dict) or not native:
         raise DriveProtocolError("Drive response has no structured connector result")
@@ -311,7 +338,25 @@ def _native_result(result, tool, arguments):
                 or native.get("title") != arguments["title"]):
             raise DriveProtocolError("Google Drive imported the document outside its declared destination or title")
         native = dict(native, id=identity, mime_type=native["mimeType"], parent_id=native["parentId"])
-    if tool == "batch_update_document":
+    if tool == _CLEANUP_TOOL:
+        if native.get("success") is not True:
+            raise DriveOperationError("Drive did not confirm moving the Processing document to Trash")
+        return native
+    if tool == "update_file" and "name" not in arguments:
+        if (native.get("success") is not True or native.get("id") != arguments["fileId"]
+                or native.get("accepted_input") is not None
+                or native.get("parent_ids") != [arguments["addParents"]]
+                or native.get("mime_type") != "application/vnd.google-apps.document"):
+            raise DriveProtocolError("Drive did not confirm the trashed document’s parent")
+        return native
+    if tool == "update_file":
+        if (native.get("success") is not True or native.get("id") != arguments["fileId"]
+                or native.get("accepted_input") is not None
+                or native.get("parent_ids") != [arguments["addParents"]]
+                or native.get("title") != arguments["name"]
+                or native.get("mime_type") != "application/vnd.google-apps.folder"):
+            raise DriveProtocolError("Drive did not confirm the intended meeting folder move")
+    elif tool == "batch_update_document":
         if (native.get("documentId") != arguments["document_id"]
                 or not isinstance(native.get("replies"), list)):
             raise DriveProtocolError("Google Docs did not confirm the requested document edit")
@@ -369,6 +414,7 @@ def _interruptions():
 
 
 class _RPC:
+    instructions = "No model turns. Only one explicitly specified Drive operation is authorized."
     NOTIFICATIONS = frozenset((
         "remoteControl/status/changed", "thread/started", "thread/status/changed",
         "mcpServer/startupStatus/updated", "warning", "configWarning",
@@ -435,7 +481,8 @@ class _RPC:
             detail = error.get("message", "") if isinstance(error, dict) else ""
             if isinstance(detail, str) and "approval" in detail.lower():
                 raise DriveOperationError("Codex requires approval for this Drive operation")
-            raise operation_error(detail, "Codex rejected the Drive setup or operation request")
+            raise tag(operation_error(detail, "Codex rejected the Drive setup or operation request"),
+                      response_reason(error), self.tool)
         result = message.get("result")
         if not isinstance(result, dict):
             raise DriveProtocolError("Codex returned an unreadable RPC response")
@@ -444,7 +491,7 @@ class _RPC:
             self.queue({"id": 2, "method": "thread/start", "params": {
                 "ephemeral": True, "cwd": str(self.directory), "runtimeWorkspaceRoots": [],
                 "environments": [], "approvalPolicy": "never", "sandbox": "read-only",
-                "baseInstructions": "No model turns. Only one explicitly specified Drive operation is authorized."}})
+                "baseInstructions": self.instructions}})
             self.expected_id = 2
         elif identity == 2:
             thread = result.get("thread")
@@ -460,6 +507,21 @@ class _RPC:
         else:
             self.result = _native_result(result, self.tool, self.arguments)
             self.done = True
+
+
+class _StageReads(_RPC):
+    """One account, one upload stage, no model turns or writes."""
+    instructions = "No model turns or writes. Only the requested Drive verification reads are authorized."
+
+    def next_read(self, tool, arguments):
+        if not self.done or self.outgoing or tool not in STAGE_READS:
+            raise DriveProtocolError("Only sequential Drive verification reads may reuse this connection")
+        self.tool, self.arguments = tool, arguments
+        self.done, self.result, self.dispatched = False, None, False
+        self.expected_id += 1
+        self.queue({"id": self.expected_id, "method": "mcpServer/tool/call", "params": {
+            "threadId": self.thread, "server": "codex_apps", "tool": "google_drive." + tool,
+            "arguments": arguments}})
 
 
 class _AccountsRPC(_RPC):
@@ -580,6 +642,8 @@ def _stream(process, rpc, timeout, max_output_bytes, cancelled=None):
                                 buffer[:] = rest
                                 if extra.strip():
                                     rpc.consume(extra)
+                            if isinstance(rpc, _StageReads) and buffer.strip():
+                                raise DriveProtocolError("Incomplete data after Drive verification")
                             return rpc.result
     raise DriveProtocolError("Codex did not return a verified Drive result")
 
@@ -596,6 +660,80 @@ class CodexDriveTransport:
         self.timeout, self.max_output_bytes = timeout, max_output_bytes
         self.cancelled = cancelled
         self.account_link_id = validate_account_link_id(account_link_id)
+
+    @contextmanager
+    def stage_reads(self):
+        """Reuse only the verification channel, never a write or account change.
+
+        Each network call still reads current data. Reads are sequential and
+        individually bounded. A new process is used for the next job or stage.
+        """
+        link = self.account_link_id
+        executable = shutil.which(self.executable)
+        if not executable or not link:
+            raise DriveProtocolError("A pinned Google Drive connection is required for verification")
+        with tempfile.TemporaryDirectory(prefix="quill-drive-read-") as temporary, _interruptions():
+            directory = Path(temporary)
+            directory.chmod(0o700)
+            argv = command(executable, directory, "get_file_metadata")
+            for method in sorted(STAGE_READS - {"get_file_metadata"}):
+                prefix = f"apps.{CONNECTOR}.tools.{method}."
+                argv.extend(["-c", prefix + "enabled=true", "-c", prefix + 'approval_mode="auto"'])
+            process = rpc = None
+            active, reopened = True, False
+
+            def close_reader():
+                nonlocal process, rpc
+                if process is not None:
+                    try:
+                        stop_process_group(process)
+                    finally:
+                        for pipe in (process.stdin, process.stdout, process.stderr):
+                            if pipe and not pipe.closed:
+                                pipe.close()
+                        process = rpc = None
+
+            def invoke(tool, arguments):
+                nonlocal process, rpc, active, reopened
+                if not active or tool not in STAGE_READS or self.account_link_id != link:
+                    raise DriveProtocolError("Unexpected operation on the Drive verification channel")
+                values = validate_arguments(tool, arguments, account_link_id=link)
+                while True:
+                    if self.account_link_id != link or self.cancelled and self.cancelled():
+                        active = False
+                        raise DriveOperationError("Drive verification was stopped")
+                    reused = process is not None
+                    try:
+                        if process is None:
+                            rpc = _StageReads(directory, tool, values)
+                            process = subprocess.Popen(argv, cwd=directory, env=child_environment(executable),
+                                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                       stderr=subprocess.PIPE, start_new_session=True,
+                                                       pass_fds=child_lease_fds())
+                        else:
+                            rpc.next_read(tool, values)
+                        limit = max(self.max_output_bytes, 8_000_000) if tool == "get_document" else self.max_output_bytes
+                        return _stream(process, rpc, self.timeout, limit, self.cancelled)
+                    except OSError:
+                        active = False
+                        raise DriveTransportError("Drive verification could not finish") from None
+                    except DriveTransportError as error:
+                        tag(error, operation=tool)
+                        if (not reopened and tool == "get_document" and not error.outcome_unknown
+                                and (getattr(error, "temporary_doc_read", False)
+                                     or reused and getattr(error, "unconfirmed_doc_read", False))):
+                            reopened = True
+                            close_reader()
+                            continue
+                        if reopened and tool == "get_document":
+                            error.doc_reader_reopened = True
+                        active = False
+                        raise
+            try:
+                yield invoke
+            finally:
+                active = False
+                close_reader()
 
     def discover_accounts(self):
         """List connected Drive account candidates; verify selection with get_profile."""
@@ -621,7 +759,42 @@ class CodexDriveTransport:
                               timeout=self.timeout, max_output_bytes=self.max_output_bytes,
                               tool_name=tool_name, cancelled=self.cancelled,
                               account_link_id=self.account_link_id)
-        return self._run_rpc(executable, tool_name, arguments)
+        link = self.account_link_id
+        try:
+            return self._run_rpc(executable, tool_name, arguments)
+        except DriveOperationError as error:
+            # Reopen once for the identical pinned document only. Sending a
+            # second copy/update or switching accounts is never safe here.
+            if (tool_name != "get_document" or not link or self.account_link_id != link
+                    or arguments.get("link_id") != link or error.outcome_unknown
+                    or not getattr(error, "temporary_doc_read", False)
+                    or self.cancelled and self.cancelled()):
+                raise
+        try:
+            return self._run_rpc(executable, tool_name, arguments)
+        except DriveTransportError as error:
+            error.doc_reader_reopened = True
+            raise
+
+    def clear_document(self, document_id, notes_id, root_id, *, detach):
+        """An explicitly confirmed cleanup only. Never accept a URL, content or arbitrary metadata."""
+        ids = (document_id, notes_id, root_id)
+        if (not self.account_link_id or type(detach) is not bool
+                or not all(isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", k) for k in ids)
+                or len(set(ids)) != len(ids)):
+            raise DriveProtocolError("Verify the Processing document and its folders")
+        if self.cancelled and self.cancelled():
+            raise DriveOperationError("Processing cleanup stopped")
+        executable = shutil.which(self.executable)
+        if not executable:
+            raise DriveTransportError("Connect Google Drive in Codex")
+        if detach:
+            tool = "update_file"
+            args = {"fileId": document_id, "removeParents": notes_id, "addParents": root_id}
+        else:
+            tool = _CLEANUP_TOOL
+            args = {"url": "https://docs.google.com/document/d/" + document_id + "/edit"}
+        return self._run_rpc(executable, tool, account_arguments(args, self.account_link_id))
 
     def _run_rpc(self, executable, tool_name, arguments, *, discovery=False):
         with tempfile.TemporaryDirectory(prefix="quill-codex-drive-") as temporary:
@@ -640,11 +813,12 @@ class CodexDriveTransport:
                     output_limit = max(self.max_output_bytes, 8_000_000) if discovery or tool_name == "get_document" else self.max_output_bytes
                     return _stream(process, rpc, self.timeout, output_limit, self.cancelled)
                 except DriveTransportError as error:
-                    error.outcome_unknown = tool_name in WRITE_TOOLS and rpc.dispatched
+                    tag(error, operation=tool_name)
+                    error.outcome_unknown = tool_name in WRITE_TOOLS | {_CLEANUP_TOOL} and rpc.dispatched
                     raise
                 except OSError as error:
                     raise DriveTransportError("Codex app-server could not complete the Drive operation",
-                                              outcome_unknown=tool_name in WRITE_TOOLS and rpc.dispatched) from error
+                                              outcome_unknown=tool_name in WRITE_TOOLS | {_CLEANUP_TOOL} and rpc.dispatched) from error
                 finally:
                     if process is not None:
                         try:

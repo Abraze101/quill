@@ -75,8 +75,11 @@ def processing_meetings(config_path, state, job=None):
             if not item["retryable"]:
                 continue
             tasks = queue.tasks(item["job"])
-            selected = [task for task in tasks if task["status"] in ("failed", "retry")]
-            item["retryable"] = all(configured(current.get(task["stage"], {}), task["stage"]) for task in selected)
+            from quill_workflow.queue_status import can_retry
+            selected = [task for task in tasks if can_retry(task)]
+            from quill_workflow.pipeline import INBOX
+            item["retryable"] = all(configured(current.get(INBOX.get(task["stage"], task["stage"]), {}),
+                                               INBOX.get(task["stage"], task["stage"])) for task in selected)
         return _processing_cards(result, state, include_worker=job is None)
     finally:
         queue.close()
@@ -85,7 +88,13 @@ def processing_meetings(config_path, state, job=None):
 def retry_meeting(job, revision, config_path, state):
     queue = Queue(state)
     try:
-        stages = queue.retry_failed(job, revision, load_config(config_path))
+        from quill_workflow import cloud_retention
+        check = cloud_retention.status(queue.state, job)
+        if check and check[2] and check[2] == revision:
+            cloud_retention.retry(queue.state, job, revision, load_config(config_path))
+            stages = ["cloud"]
+        else:
+            stages = queue.retry_failed(job, revision, load_config(config_path))
         reset_recovery(queue.state)
         queue.write_status()
         start_worker(config_path, queue.state)
@@ -182,13 +191,15 @@ def review_action_summaries(config_path, state):
         removals, cancellations = deletion.summaries(stopped)
         with closing(RoutingReviews(queue.state)) as reviews:
             routing = {}
-            for job, status, companies, approved in reviews.db.execute(
+            for job, status, companies, approved, missing in reviews.db.execute(
                     "SELECT job,json_extract(record,'$.status'),json_extract(record,'$.companies'),"
-                    "json_extract(record,'$.approved_route') FROM routing_reviews "
+                    "json_extract(record,'$.approved_route'),json_extract(record,'$.untranscribed_source') FROM routing_reviews "
                     "ORDER BY json_extract(record,'$.created_at'),job"):
                 if job not in stopped:
                     routing[job] = {"job": job, "status": status, "approved_route": json.loads(approved) if approved else None,
                                     "companies": [{"id": row["id"], "name": row["name"]} for row in json.loads(companies)]}
+                    if missing in ("mic", "system"):
+                        routing[job]["untranscribed_source"] = missing
         skipped = {job for job, record in routing.items() if record["status"] == "skipped"}
         tasks = list(queue.db.execute("SELECT job,stage,status,error FROM tasks ORDER BY job,stage"))
         processing = meetings(queue, summary_tasks=tasks, stopped=stopped, skipped=skipped)
@@ -205,8 +216,15 @@ def review_action_summaries(config_path, state):
                     resume[job] = stages
         with closing(SharingReviews(queue.state, config_path)) as sharing:
             cards = sharing.summaries(removed, stopped)
+        # The sidebar shows all current destinations. Per-meeting buttons
+        # still use the choices saved at recording time, even after changes.
+        from quill_workflow.drive_destinations import new_job
+        try:
+            catalog = new_job(current)
+        except WorkflowError:
+            catalog = current
         folder_catalog = [{key: company[key] for key in ("id", "name", "drive_folder_id", "drive_folder_path")
-                           if key in company} for company in current.get("route", {}).get("companies", [])]
+                           if key in company} for company in catalog.get("route", {}).get("companies", [])]
         return {"routing": routing, "folder_catalog": folder_catalog, "resume": resume, "processing": _processing_cards(processing, state),
                 "sharing": cards, "cancellation": cancellations, "deletion": removals}
 
@@ -316,7 +334,7 @@ class _SupervisedCompletionQueue:
     def has_work(self):
         from quill_workflow.local_deletion import pending_deletions
         return (self.queue.has_work() or pending_automatic_suggestions(self.config_path, self.queue.state)
-                or pending_deletions(self.queue.state))
+                or pending_deletions(self.queue.state) or bool(_cloud_job(self.queue, self.config_path)))
 
 
 def acquire_worker_lock(lock, state):
@@ -338,15 +356,29 @@ def acquire_worker_lock(lock, state):
     return True
 
 
+def _cloud_job(queue, config_path, skipped=()):
+    from quill_workflow.cloud_review import activation
+    current = load_config(config_path)
+    if activation(current):
+        from quill_workflow.cloud_retention import next_job
+        try:
+            return next_job(queue, current, skipped)
+        except Exception:
+            # A verification scan must not stop capture handoff or filing.
+            # Unchanged receipts allow the supervisor to check again later.
+            return None
+
+
 def process_work(queue, config_path, lock_fd, once):
     """One worker owns the lock; local notes can progress throughout a Drive transfer."""
     from quill_workflow.local_naming import name_pending
-    from quill_workflow.pipeline import PREPARE_MEDIA
+    from quill_workflow.pipeline import INBOX, PREPARE_MEDIA
 
     skill = Path(__file__).parent / "skills/call-summary/SKILL.md"
     stopped = Event()
+    local_progress = Event()
     local_stages = ("notes", "route")
-    drive_stages = ("archive", "publish", PREPARE_MEDIA)
+    drive_stages = ("archive", "publish", PREPARE_MEDIA, *INBOX)
 
     def enabled():
         return enabled_stages(config_path)
@@ -362,7 +394,8 @@ def process_work(queue, config_path, lock_fd, once):
             while not stopped.is_set():
                 processed = 0
                 if local.has_work(stages=local_stages):
-                    processed = local.run_ready(runner, enabled=enabled, stages=local_stages)
+                    processed = local.run_ready(runner, enabled=enabled, stages=local_stages,
+                                                progress_event=local_progress)
                 if once:
                     return processed
                 stopped.wait(1)
@@ -373,10 +406,17 @@ def process_work(queue, config_path, lock_fd, once):
                         on_completed=lambda stage, job, receipt: completion_autosuggest(
                             stage, job, receipt, config_path, queue.state))
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="quill-notes") as executor:
+    # One isolated verifier uses a different SQLite connection. Long readbacks
+    # cannot hold up capture, transcription, new Drive uploads or folder choices.
+    verification = None
+    attempted = set()
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="quill-worker") as executor:
         local = executor.submit(process_local)
         try:
             while True:
+                # Clear before reading the queue. A completion during a slow
+                # Drive call must still wake the next pass.
+                local_progress.clear()
                 if local.done():
                     local.result()
                 if reconcile_deletions(config_path, queue.state):
@@ -391,9 +431,25 @@ def process_work(queue, config_path, lock_fd, once):
                 queue.write_status()
                 reconcile_approved_reviews(queue, load_config(config_path))
                 reconcile_automatic_suggestions(queue, config_path)
-                if once or (not queue.has_work() and not pending_automatic_suggestions(config_path, queue.state)):
+                if verification is not None and verification.done():
+                    try:
+                        verification.result()
+                    except Exception:
+                        # A busy writer or a failed local state write can be
+                        # reconciled by the supervisor. Never fail a normal task.
+                        pass
+                    verification = None
+                    queue.write_status()
+                if verification is None:
+                    job = _cloud_job(queue, config_path, attempted)
+                    if job:
+                        from quill_workflow.cloud_retention import run_one
+                        attempted.add(job)
+                        verification = executor.submit(run_one, queue.state, config_path, job)
+                if once or (verification is None and not queue.has_work()
+                            and not pending_automatic_suggestions(config_path, queue.state)):
                     break
-                time.sleep(5)
+                local_progress.wait(1 if verification is not None else 5)
         finally:
             stopped.set()
 
@@ -428,6 +484,8 @@ def _resumable_stages(queue, record, current):
     if not saved or saved["status"] != "approved" or saved["revision"] != record["revision"]:
         raise WorkflowError("This meeting review changed; reopen the current review")
     frozen = route_settings(json.loads(tasks["route"]["settings"]))
+    from quill_workflow.drive_destinations import live
+    current = live(current, frozen)
     if not preserves_company_map(route_settings(current["route"])["companies"], frozen["companies"]):
         raise WorkflowError("Company folders changed; this meeting needs a new review")
     result = queue.state / "results" / record["job"]
@@ -542,6 +600,9 @@ def main(argv=None):
     parser.add_argument("--state", default=str(Path.home() / ".local/state/quill/workflow"))
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("drive-accounts", help="List connected Drive accounts without selecting one")
+    pair = sub.add_parser("drive-destinations", help="Verify both Drives or save an initial pairing for new meetings")
+    pair.add_argument("--plan", help="Private JSON connection plan to verify")
+    pair.add_argument("--save-revision", help="Save only if this exact workflow revision is still current")
     drive_select = sub.add_parser("drive-select", help="Verify and save one explicitly selected Drive account")
     drive_select.add_argument("--link-id", required=True)
     drive_select.add_argument("--revision", required=True)
@@ -557,15 +618,23 @@ def main(argv=None):
     retry = sub.add_parser("retry", help="Retry only failed steps for one unchanged meeting")
     retry.add_argument("job")
     retry.add_argument("--revision", required=True)
+    recovery = sub.add_parser("keep-recovery-copy", help="Review a filed meeting with an audio gap and retain its Mac copy")
+    recovery.add_argument("job")
+    recovery.add_argument("--revision", help="Apply only the exact local check returned by the preview")
+    gap = sub.add_parser("verify-audio-cleanup", help="Check a filed recording with an audio gap before Mac cleanup")
+    gap.add_argument("job")
+    gap.add_argument("--trash-revision", help="Verify all cloud copies, then move this reviewed recording to Mac Trash")
     sub.add_parser("status")
     sub.add_parser("delete-work", help="Finish confirmed local deletions after processing stops")
     sub.add_parser("reviews", help="List saved company-folder reviews")
     refresh = sub.add_parser("refresh-folder-choices", help="Refresh one held meeting's folder choices from current settings")
     refresh.add_argument("job")
     refresh.add_argument("--revision", required=True)
+    refresh.add_argument("--drive-revision", help="For an unfiled legacy review, opt in to the verified two-Drive map")
     review = sub.add_parser("review", help="Open the local company-folder review page")
+    review.add_argument("--classic", action="store_true", help="Open only the original Processing Center")
     review.add_argument("--no-open", action="store_true", help="Serve without opening a browser")
-    review.add_argument("--timeout", type=float, default=1800)
+    review.add_argument("--timeout", type=float, help="Hard session timeout in seconds, including active playback")
     review.add_argument("--print-url", action="store_true", help="Print the private localhost review address")
     sharing_work = sub.add_parser("sharing-work", help="Finish one explicitly requested sharing review")
     sharing_work.add_argument("job")
@@ -582,7 +651,8 @@ def main(argv=None):
     keep.add_argument("--revision", required=True)
     release = sub.add_parser("release")
     release.add_argument("job")
-    release.add_argument("stage", choices=WORKFLOW_STAGES)
+    from quill_workflow.pipeline import INBOX
+    release.add_argument("stage", choices=(*WORKFLOW_STAGES, *INBOX))
     attach = sub.add_parser("attach-transcript", help="Attach this session's transcript to a held job; does not start processing")
     attach.add_argument("job")
     attach.add_argument("transcript")
@@ -592,13 +662,16 @@ def main(argv=None):
     name_local.add_argument("--display-title", help="Set a reviewed participants-first title for this local meeting")
     name_local.add_argument("--meeting-date", help="Verified recording-local date for a reviewed title (YYYY-MM-DD)")
     args = parser.parse_args(argv)
-    if args.command in ("drive-accounts", "drive-select"):
+    if args.command in ("drive-accounts", "drive-select", "drive-destinations"):
         # Account setup must not open or migrate the meeting queue. Native UI
         # consumers receive one bounded JSON response, including failures.
         from quill_workflow.drive_accounts import list_accounts, select_account
         from quill_workflow.codex_drive_transport import DriveTransportError
         try:
-            if args.command == "drive-accounts":
+            if args.command == "drive-destinations":
+                from quill_workflow.drive_destinations import check_or_pair
+                result = check_or_pair(args.config, args.state, plan_file=args.plan, revision=args.save_revision)
+            elif args.command == "drive-accounts":
                 result = list_accounts(args.config)
             else:
                 result = {"drive_account": select_account(args.config, args.state, args.link_id, args.revision,
@@ -606,7 +679,12 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, allow_nan=False))
             return 0
         except (WorkflowError, DriveTransportError, OSError, ValueError) as error:
-            print(json.dumps({"error": str(error)[:1000]}, ensure_ascii=False))
+            from quill_workflow.drive_issues import describe
+            if args.command == "drive-destinations" or isinstance(error, (DriveTransportError, OSError)):
+                message = describe(error, getattr(error, "drive_check", "Drive setup"))
+            else:
+                message = str(error)[:1000]
+            print(json.dumps({"error": message}, ensure_ascii=False))
             return 1
         except Exception:
             print(json.dumps({"error": "Could not finish Google Drive account setup. Try again."}))
@@ -635,6 +713,19 @@ def main(argv=None):
         elif args.command == "retry":
             retry_meeting(args.job, args.revision, args.config, queue.state)
             print("Retry requested for this meeting.")
+        elif args.command == "keep-recovery-copy":
+            from quill_workflow.cloud_retention import keep_recovery_copy
+            result = keep_recovery_copy(queue.state, args.config, args.job, args.revision)
+            if result["kept"]:
+                queue.write_status()
+            print(json.dumps(result))
+        elif args.command == "verify-audio-cleanup":
+            from quill_workflow.cloud_retention import verify_audio_cleanup
+            result = verify_audio_cleanup(queue.state, args.config, args.job, args.trash_revision)
+            if result["scheduled"]:
+                queue.write_status()
+                start_worker(args.config, queue.state)
+            print(json.dumps(result))
         elif args.command == "supervise":
             # Enforce the same app-parent boundary before startup recovery can
             # dispatch a lookup; supervise() keeps checking it for its lifetime.
@@ -668,7 +759,8 @@ def main(argv=None):
                 reviews.close()
         elif args.command == "refresh-folder-choices":
             from quill_workflow.folder_choice_refresh import refresh_folder_choices
-            record = refresh_folder_choices(queue, args.config, args.job, args.revision)
+            record = refresh_folder_choices(queue, args.config, args.job, args.revision,
+                                            drive_revision=args.drive_revision)
             print(json.dumps({"job": record["job"], "status": record["status"], "revision": record["revision"]}))
         elif args.command in ("choose-company", "keep-local"):
             reviews = RoutingReviews(queue.state)
@@ -680,16 +772,16 @@ def main(argv=None):
             finally:
                 reviews.close()
             resume_reviewed_job(record, args.config, queue.state)
-            print("Folder choice saved." if record["status"] == "approved" else "Meeting will stay local.")
+            print("Folder choice saved." if record["status"] == "approved" else "Further Drive filing stopped.")
         elif args.command == "review":
             from quill_workflow.review_server import serve_review
             from quill_workflow.local_deletion import pending_deletions
             if pending_deletions(queue.state):
                 start_deletion_worker(args.config, queue.state)
-            if reconcile_approved_reviews(queue, config) or queue.has_work():
+            if reconcile_approved_reviews(queue, config) or queue.has_work() or _cloud_job(queue, args.config):
                 start_worker(args.config, queue.state)
             from quill_workflow.speaker_corrections import SpeakerCorrections
-            speakers = SpeakerCorrections(queue.state)
+            speakers = SpeakerCorrections(queue.state, args.config)
             def speaker_decision(action, job, revision, speaker_id, **fields):
                 from quill_workflow.speaker_notes import start_refresh
                 if action == "speaker_refresh_notes":
@@ -700,24 +792,27 @@ def main(argv=None):
                     speakers.decision(action, job, revision, speaker_id, **fields)
                 if action in ("speaker_save", "speaker_clear", "speaker_refresh_notes"):
                     start_refresh(queue.state, job, args.config)
-            serve_review(queue.state,
-                         action_summaries=lambda: review_action_summaries(args.config, queue.state),
-                         speaker_options=speakers.options, on_speaker=speaker_decision,
-                         on_decision=lambda record: resume_reviewed_job(record, args.config, queue.state),
-                         resume_options=lambda record: resumable_stages(record, args.config, queue.state),
-                         on_resume=lambda record, stages: resume_waiting_work(record, args.config, queue.state, stages),
-                         processing_options=lambda job=None: processing_meetings(args.config, queue.state, job),
-                         on_retry=lambda job, revision: retry_meeting(job, revision, args.config, queue.state),
-                         sharing_options=lambda job=None: sharing_options(args.config, queue.state, job),
-                         on_sharing=lambda action, job, revision, emails=None, suggestion=None: sharing_decision(
-                             action, job, revision, emails, args.config, queue.state, suggestion),
-                         deletion_options=lambda job=None: deletion_options(args.config, queue.state, job),
-                         on_delete=lambda action, job, revision, confirmation=None: deletion_decision(
-                             action, job, revision, args.config, queue.state, confirmation),
-                         cancellation_options=lambda job=None: cancellation_options(args.config, queue.state, job),
-                         on_cancel_processing=lambda job, revision: cancel_processing(job, revision, args.config, queue.state),
-                         open_browser=not args.no_open, timeout_seconds=args.timeout,
-                         on_ready=(lambda url: print(url, flush=True)) if args.print_url else None)
+            # Let server_close cancel a pending private review when the Mac launcher quits.
+            with worker_termination():
+                serve_review(queue.state, coaching_config=args.config, cleanup_config=args.config, recent=not args.classic,
+                             action_summaries=lambda: review_action_summaries(args.config, queue.state),
+                             speaker_options=speakers.options, on_speaker=speaker_decision,
+                             on_decision=lambda record: resume_reviewed_job(record, args.config, queue.state),
+                             resume_options=lambda record: resumable_stages(record, args.config, queue.state),
+                             on_resume=lambda record, stages: resume_waiting_work(record, args.config, queue.state, stages),
+                             processing_options=lambda job=None: processing_meetings(args.config, queue.state, job),
+                             on_retry=lambda job, revision: retry_meeting(job, revision, args.config, queue.state),
+                             sharing_options=lambda job=None: sharing_options(args.config, queue.state, job),
+                             on_sharing=lambda action, job, revision, emails=None, suggestion=None: sharing_decision(
+                                 action, job, revision, emails, args.config, queue.state, suggestion),
+                             deletion_options=lambda job=None: deletion_options(args.config, queue.state, job),
+                             on_delete=lambda action, job, revision, confirmation=None: deletion_decision(
+                                 action, job, revision, args.config, queue.state, confirmation),
+                             cancellation_options=lambda job=None: cancellation_options(args.config, queue.state, job),
+                             on_cancel_processing=lambda job, revision: cancel_processing(job, revision, args.config, queue.state),
+                             open_browser=not args.no_open, timeout_seconds=1800 if args.timeout is None else args.timeout,
+                             playback_grace=args.timeout is None and not args.classic,
+                             on_ready=(lambda url: print(url, flush=True)) if args.print_url else None)
         elif args.command == "delete-work":
             from quill_workflow.local_deletion import _lock, ProcessingBusy
             try:

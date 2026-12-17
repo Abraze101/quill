@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from quill_workflow.codex_routing import run, validate_result
+from quill_workflow.codex_routing import routing_transcript, run, validate_result
 from quill_workflow.pipeline import WorkflowError, atomic_json
 
 
@@ -66,7 +66,10 @@ class CodexRoutingTests(unittest.TestCase):
         call = json.loads(capture.read_text())
         self.assertEqual(json.loads(self.output.read_text()), self.suggestion)
         self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o600)
-        self.assertEqual(call["payload"]["transcript"], self.source)
+        transcript = call["payload"]["transcript"]
+        self.assertEqual(transcript["segment_fields"], ["segment_index", "speaker", "source", "text"])
+        self.assertEqual(transcript["segments"], [[i, None, None, row["text"]]
+                                                for i, row in enumerate(self.source["segments"])])
         self.assertEqual([set(c) for c in call["payload"]["companies"]],
                          [{"id", "name", "description"}] * 2)
         self.assertNotIn("PRIVATE_", json.dumps(call))
@@ -89,6 +92,23 @@ class CodexRoutingTests(unittest.TestCase):
         self.assertIn("entire", call["instructions"])
         self.assertIn("Use only the aliases supplied with each", call["instructions"])
         self.assertNotIn("Known spelling variants", call["instructions"])
+
+    def test_long_routing_input_preserves_every_line_and_original_evidence_indices(self):
+        late_quote = "No, this isn't Acme's project. It's Beta’s own work."
+        segments = [{"speaker": "mic_speaker_1", "source": "mic", "text": "Acme is a customer.",
+                     "start_ms": i * 1000, "end_ms": i * 1000 + 900}
+                    for i in range(4400)]
+        segments[17]["text"] = ""
+        segments[-1].update(speaker="system_speaker_2", source="system", text=late_quote)
+        source = {"segments": segments, "capture_quality": {"status": "partial"},
+                  "speakers": {"mic_speaker_1": {"label": "Host"}}}
+        compact = routing_transcript(source)
+        self.assertEqual(compact["capture_quality"], source["capture_quality"])
+        self.assertEqual(compact["speakers"], source["speakers"])
+        self.assertEqual(compact["segments"], [[i, row["speaker"], row["source"], row["text"]]
+                                               for i, row in enumerate(segments)])
+        self.assertEqual(compact["segments"][-1], [4399, "system_speaker_2", "system", late_quote])
+        self.assertLess(len(json.dumps(compact)), len(json.dumps(source)) * 0.6)
 
     def test_only_configured_aliases_reach_model_without_destination_ids(self):
         self.company_list[0]["aliases"] = ["Ackme", "ACKME"]

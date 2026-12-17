@@ -345,23 +345,25 @@ class AutomaticSuggestionWorkflowTests(unittest.TestCase):
         reviews.close.assert_called_once()
 
     def test_worker_remains_awake_for_bounded_pending_dispatch_after_filing(self):
+        progress = Mock(spec=workflow.Event)
         with patch.object(workflow, 'reconcile_automatic_suggestions', return_value=0) as reconcile, \
                 patch.object(workflow, 'ConnectorRunner'), \
                 patch.object(workflow, 'pending_automatic_suggestions', side_effect=[True, False]) as pending, \
-                patch.object(workflow.time, 'sleep') as sleep:
+                patch.object(workflow, 'Event', side_effect=[workflow.Event(), progress]):
             self.assertEqual(workflow.main(['--config', str(self.config_path), '--state', str(self.queue.state), 'work']), 0)
         self.assertEqual(reconcile.call_count, 4)
         self.assertEqual(pending.call_count, 2)
-        sleep.assert_called_once_with(5)
+        progress.wait.assert_called_once_with(5)
 
     def test_once_worker_never_waits_for_pending_automatic_dispatch(self):
+        progress = Mock(spec=workflow.Event)
         with patch.object(workflow, 'reconcile_automatic_suggestions', return_value=0), \
                 patch.object(workflow, 'ConnectorRunner'), \
                 patch.object(workflow, 'pending_automatic_suggestions', return_value=True) as pending, \
-                patch.object(workflow.time, 'sleep') as sleep:
+                patch.object(workflow, 'Event', side_effect=[workflow.Event(), progress]):
             self.assertEqual(workflow.main(['--config', str(self.config_path), '--state', str(self.queue.state), 'work', '--once']), 0)
         pending.assert_not_called()
-        sleep.assert_not_called()
+        progress.wait.assert_not_called()
 
     def test_startup_launch_failure_gets_one_supervised_worker_without_queue_work(self):
         self.add_job('new-job')

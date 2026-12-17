@@ -85,6 +85,117 @@ class CodexDriveTransportTests(unittest.TestCase):
         self.assertFalse(Path(setup["cwd"]).exists())
         self.assertNotIn("turn/start", [request["method"] for request in requests])
 
+    def test_verification_reuses_one_ephemeral_reader_only_inside_a_pinned_stage(self):
+        result = {"content": [], "structuredContent": self.native, "isError": False}
+        call = "send({'id':request['id'], 'result':" + repr(result) + "})"
+        transport = CodexDriveTransport(self.fake(call=call), account_link_id="link_one")
+        with transport.stage_reads() as read:
+            for _ in range(3):
+                self.assertEqual(read("get_file_metadata", self.arguments), self.native)
+            with self.assertRaises(DriveProtocolError):
+                read("create_folder", {"parent_folder": "test1234", "name": "Should not happen"})
+            with self.assertRaises(DriveProtocolError):
+                read("get_file_metadata", dict(self.arguments, link_id="link_two"))
+            transport.account_link_id = "link_two"
+            with self.assertRaises(DriveProtocolError):
+                read("get_file_metadata", self.arguments)
+            transport.account_link_id = "link_one"
+        with self.assertRaises(DriveProtocolError):
+            read("get_file_metadata", self.arguments)
+        values = self.requests()
+        self.assertEqual([x["method"] for x in values], ["initialize", "initialized", "thread/start"]
+                         + ["mcpServer/tool/call"] * 3)
+        self.assertEqual([x["id"] for x in values[3:]], [3, 4, 5])
+        self.assertEqual({x["params"]["arguments"]["link_id"] for x in values[3:]}, {"link_one"})
+        self.assertFalse(Path(values[2]["params"]["cwd"]).exists())
+
+    def test_verification_never_accepts_a_replayed_reply_or_continues_after_error(self):
+        transport = CodexDriveTransport(self.fake(), account_link_id="link_one")
+        with transport.stage_reads() as read:
+            self.assertEqual(read("get_file_metadata", self.arguments), self.native)
+            with self.assertRaises(DriveProtocolError):
+                read("get_file_metadata", self.arguments)
+            with self.assertRaises(DriveProtocolError):
+                read("get_file_metadata", self.arguments)
+        self.assertEqual(len(self.requests()), 5)
+
+    def test_meeting_folder_move_is_account_pinned_metadata_only_and_verifies_result(self):
+        args = {"fileId": "meeting_12345678", "addParents": "filed_folder_123",
+                "removeParents": "private_folder_123", "name": "Conversation"}
+        response = {"id": args["fileId"], "success": True, "title": args["name"],
+                    "parent_ids": [args["addParents"]], "mime_type": "application/vnd.google-apps.folder"}
+        pinned = "link_test"
+        result = invoke("update_file", args, executable=self.fake(native=response), account_link_id=pinned)
+        self.assertEqual(result, response)
+        self.assertEqual(self.requests()[-1]["params"]["arguments"], dict(args, link_id=pinned))
+        for value in (dict(args, file_uri="/tmp/example"), dict(args, addParents="multiple,parents"),
+                      dict(args, fileId=args["removeParents"]), dict(args, name="a/b"),
+                      dict(args, addParents="root"), dict(args, mime_type="text/plain"),
+                      dict(args, permissions=[]), {k: v for k, v in args.items() if k != "removeParents"}):
+            with self.assertRaises(DriveProtocolError):
+                validate_arguments("update_file", value, account_link_id=pinned)
+        with self.assertRaises(DriveProtocolError):
+            validate_arguments("update_file", args)
+        for bad in (dict(id="changed_12345"), dict(mime_type="audio/x-caf"), dict(title="changed"),
+                    dict(parent_ids=[args["removeParents"]]), dict(accepted_input="file_uri")):
+            with self.assertRaises(DriveProtocolError):
+                _native_result({"structuredContent": dict(response, **bad), "isError": False}, "update_file", args)
+
+    def test_cleanup_is_not_an_ordinary_tool_and_only_accepts_pinned_ids(self):
+        ids = ("document_1234", "notes_123456", "work_root_1234")
+        args = {"url": "https://docs.google.com/document/d/" + ids[0] + "/edit"}
+        pin = "link_test"
+        client = CodexDriveTransport(executable=self.fake(native={"success": True}), account_link_id=pin)
+        with self.assertRaises(DriveProtocolError):
+            client.invoke("trash_file", args)
+        with self.assertRaises(DriveProtocolError):
+            CodexDriveTransport().clear_document(*ids, detach=False)
+        for invalid in ((args["url"], *ids[1:]), (ids[0], ids[0], ids[2]),
+                        (ids[0], ids[1], ids[1]), (ids[0], "../other", ids[2])):
+            with self.assertRaises(DriveProtocolError):
+                client.clear_document(*invalid, detach=True)
+        with self.assertRaises(DriveProtocolError):
+            client.clear_document(*ids, detach=1)
+        self.assertFalse(self.capture.exists())
+        self.assertEqual(client.clear_document(*ids, detach=False), {"success": True})
+        call = self.requests()[-1]["params"]
+        self.assertEqual(call["arguments"], dict(args, link_id=pin))
+        self.assertTrue(call["tool"].endswith("trash_file"))
+        with self.assertRaises(DriveOperationError):
+            _native_result({"structuredContent": {"success": False}, "isError": False}, "trash_file", args)
+
+    def test_cleanup_cannot_change_document_name_content_or_permissions(self):
+        doc, notes, root = "document_1234", "notes_123456", "work_root_1234"
+        args = {"fileId": doc, "removeParents": notes, "addParents": root}
+        response = {"success": True, "id": doc, "title": "Synthetic Doc", "parent_ids": [root],
+                    "mime_type": "application/vnd.google-apps.document"}
+        client = CodexDriveTransport(executable=self.fake(native=response), account_link_id="link_test")
+        self.assertEqual(client.clear_document(doc, notes, root, detach=True), response)
+        self.assertEqual(self.requests()[-1]["params"]["arguments"], dict(args, link_id="link_test"))
+        with self.assertRaises(DriveProtocolError):
+            client.invoke("update_file", args)
+        for bad in (dict(parent_ids=[notes]), dict(mime_type="application/vnd.google-apps.folder"),
+                    dict(id=notes), dict(accepted_input="file_uri"), dict(success=False)):
+            with self.assertRaises(DriveProtocolError):
+                _native_result({"structuredContent": dict(response, **bad), "isError": False}, "update_file", args)
+
+    def test_move_preserves_generated_drive_dates_but_rejects_path_components(self):
+        from datetime import datetime, timezone
+        from quill_workflow.drive_upload import _folder_name
+        args = {"fileId": "meeting_12345678", "addParents": "filed_folder_123",
+                "removeParents": "private_folder_123"}
+        for date in (datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 12, 31, tzinfo=timezone.utc)):
+            for title in ("Revised quote", "New / revised quote", None):
+                name = _folder_name(date, "abc123", title, "UTC")
+                with self.subTest(name=name):
+                    checked = validate_arguments("update_file", dict(args, name=name), account_link_id="link_test")
+                    self.assertEqual(checked["name"], name)
+        for name in ("a/b - 1/1/26", "Meeting - 12/31/26/other", "Meeting - 1/2/26 - a/b",
+                     "Meeting - 1/2/26 - ..", "Meeting - 13/1/26", "Meeting - 12/32/26",
+                     "Meeting - 1/2/26\n", "A\\B - 1/1/26", "../other", "1/1/26"):
+            with self.subTest(name=name), self.assertRaises(DriveProtocolError):
+                validate_arguments("update_file", dict(args, name=name), account_link_id="link_test")
+
     def test_selected_account_is_pinned_in_direct_read_and_write_arguments(self):
         link = "link_synthetic_account"
         cases = [("get_file_metadata", self.arguments, self.native),

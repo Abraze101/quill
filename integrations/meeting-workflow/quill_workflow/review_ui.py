@@ -132,6 +132,7 @@ details>p,details>ul{margin:14px 16px}details>form{margin:14px 16px}details>.not
 .folder-branch[open]>summary::before,.folder-branch:has(input:checked,input:user-invalid)>summary::before{transform:rotate(45deg)}
 .folder-list .folder-children{border-inline-start:1px solid var(--line);margin:0 0 0 13px;padding-inline-start:6px}
 .folder-picker{min-width:0;margin:0;padding:6px;border:1px solid var(--line);border-radius:8px}
+.folder-picker+.folder-picker{margin-top:12px}.folder-picker+p.muted{margin-top:10px}
 .folder-picker legend{padding:0 4px;font-size:13px;font-weight:500}.folder-choice input{margin:0;accent-color:var(--accent);flex:none}
 .folder-choice:has(:checked){background:var(--tint);color:var(--accent)}.sidebar nav>.folder-list{width:100%}
 .folder-list .nav-link{margin:0}.folder-branch:has(input:checked,input:user-invalid,.folder-children :focus)::details-content{content-visibility:visible}
@@ -174,7 +175,7 @@ def panel_header(title, status, detail, tone="neutral", step=None):
             '<p>' + escape(detail) + '</p></header>')
 
 
-def meeting_url(path, selection=None, *, view="all", folder=None, query="", tab="notes"):
+def meeting_url(path, selection=None, *, view="all", folder=None, query="", tab="notes", center=False):
     fields = {}
     if selection:
         fields["meeting"] = selection
@@ -186,6 +187,8 @@ def meeting_url(path, selection=None, *, view="all", folder=None, query="", tab=
         fields["q"] = query
     if selection and tab != "notes":
         fields["tab"] = tab
+    if center and not fields:
+        fields["view"] = "all"
     return path + ("?" + urlencode(fields) if fields else "")
 
 
@@ -211,6 +214,10 @@ def _metadata(entry):
 
 
 def _storage_label(entry):
+    if entry.get("archived_filing") and entry.get("storage_status") in ("upload_uncertain", "not_confirmed"):
+        return "Original filing unconfirmed"
+    if entry.get("drive_link") and entry.get("storage_status") in ("not_confirmed", "not_requested"):
+        return ""
     return {"saved_in_drive": "Saved in Drive", "partly_saved": "Partly saved in Drive",
             "upload_uncertain": "Drive save unconfirmed", "not_confirmed": "Drive save not confirmed",
             "not_requested": "Kept on this Mac"}.get(entry.get("storage_status"), "")
@@ -238,6 +245,10 @@ def _meeting_content(entry, path, navigation, tab):
     storage = _storage_label(entry)
     if storage and storage.casefold() != status.casefold():
         body += '<span>' + escape(storage) + '</span>'
+    if entry.get("drive_link"):
+        body += '<span>' + entry["drive_link"] + '</span>'
+    if entry.get("cleanup_status"):
+        body += '<span role="status">' + escape(entry["cleanup_status"]) + '</span>'
     body += '</div></header>'
     if entry.get("cancel_controls"):
         body += entry["cancel_controls"]
@@ -264,7 +275,8 @@ def _meeting_content(entry, path, navigation, tab):
         body += entry.get("speaker_body") or '<p class="muted">Speaker corrections are unavailable for this meeting.</p>'
     elif tab == "transcript":
         transcript = entry.get("transcript") or entry.get("transcript_text")
-        absent = ("No transcript preview is available for this meeting." if entry.get("processing_cancelled") else
+        absent = ("Connect to Drive and reopen this meeting to read the transcript." if entry.get("cloud_only") else
+                  "No transcript preview is available for this meeting." if entry.get("processing_cancelled") else
                   "A transcript preview is not available for this meeting yet. Its local files are unchanged.")
         body += ('<div class="transcript">' + escape(transcript) + '</div>' if transcript else
                  '<p class="muted">' + absent + '</p>')
@@ -273,7 +285,12 @@ def _meeting_content(entry, path, navigation, tab):
         if entry.get("recording_files"):
             body += '<p class="muted">Tracks included in this recording</p><ul>'
             for recording in entry["recording_files"]:
-                body += '<li>' + escape(recording["label"]) + ' · ' + escape(recording["name"]) + '</li>'
+                name = escape(recording["name"])
+                track = recording.get("drive_id")
+                if entry.get("archived_filing") and isinstance(track, str) and re.fullmatch(r"[A-Za-z0-9_-]{10,200}", track):
+                    name = ('<a target="_blank" rel="noopener noreferrer" href="https://drive.google.com/file/d/'
+                            + track + '/view">' + name + ' in Drive</a>')
+                body += '<li>' + escape(recording["label"]) + ' · ' + name + '</li>'
             body += '</ul>'
         else:
             body += entry.get("recording_body") or '<p class="muted">Open Quill’s recordings folder from the menu bar to find the local recording.</p>'
@@ -294,12 +311,14 @@ def _meeting_content(entry, path, navigation, tab):
                 body += '<dt>' + label + '</dt><dd>' + storage_states.get(entry["storage"][key]["status"], "No verified save information") + '</dd>'
         body += '</dl>' + entry.get("activity_body", "") + '</section>'
     elif entry.get("notes"):
+        body += entry.get("private_review", "")
         body += _reading_notes(entry["notes"])
     else:
         body += ('<p class="muted">No notes are available for this meeting.</p>' if entry.get("processing_cancelled")
                  else '<p class="muted">Notes will appear here when they’re ready.</p>')
     body += '<details class="meeting-actions"><summary>More meeting actions</summary>'
     body += '<p>' + _link('View activity', url('activity')) + '</p>'
+    body += entry.get("cleanup_controls", "")
     body += entry.get("deletion_body", "") + '</details></div></section>'
     return body
 
@@ -336,13 +355,13 @@ def folder_list(companies, render_choice, current=None):
 
 
 def workspace(entries, path, notice=None, sharing=False, preview=False, selected=None,
-              *, view="all", folder=None, query="", tab="notes", companies=None):
+              *, view="all", folder=None, query="", tab="notes", companies=None, library=False):
     """Render a read-only library or one detail; actions remain exact native POSTs.
 
     Search, folders and tabs navigate with GET. No script or external resource
     is needed, so saved transcript text cannot become executable UI content.
     """
-    navigation = {"view": view, "folder": folder, "query": query}
+    navigation = {"view": view, "folder": folder, "query": query, "center": library}
     folders = {c["id"]: c for c in companies or []}
     for entry in entries:
         for company in entry.get("companies", []):
@@ -351,7 +370,10 @@ def workspace(entries, path, notice=None, sharing=False, preview=False, selected
             folders.setdefault(entry["folder_id"], {"id": entry["folder_id"], "name": entry["folder_name"]})
     body = '<div class="workspace"><aside class="sidebar" aria-label="Quill navigation">'
     body += _link(FEATHER + 'Quill', path, 'brand') + '<nav aria-label="Meeting views">'
-    body += _link('All meetings <span class="count">' + str(len(entries)) + '</span>', path, 'nav-link', view == 'all' and not folder)
+    if library:
+        body += _link('Back to Library', path, 'nav-link')
+    body += _link('All meetings <span class="count">' + str(len(entries)) + '</span>',
+                  path + '?view=all' if library else path, 'nav-link', view == 'all' and not folder)
     count = sum(bool(e.get("attention")) for e in entries)
     body += _link('Needs attention <span class="count">' + str(count) + '</span>', meeting_url(path, view='attention'), 'nav-link', view == 'attention' and not folder)
     if folders:
@@ -359,7 +381,8 @@ def workspace(entries, path, notice=None, sharing=False, preview=False, selected
         def folder_link(company, label):
             return _link(label, meeting_url(path, folder=company["id"]), 'nav-link', folder == company["id"])
         body += folder_list(folders.values(), folder_link, current=folder)
-    body += '</nav><p class="sidebar-foot">On this Mac</p></aside><div class="meeting-main">'
+    location = "Mac and Drive" if any(e.get("cloud_only") for e in entries) else "On this Mac"
+    body += '</nav><p class="sidebar-foot">' + location + '</p></aside><div class="meeting-main">'
     if preview:
         body += '<p class="demo-banner">Design preview · Sample meetings. Actions stay in this preview.</p>'
     if notice:

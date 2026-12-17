@@ -221,7 +221,7 @@ automatic recording. See [recording reminders](recording-visibility-safety.md#me
 The feather menu shows recording and meeting actions while other apps are active.
 The checkmark beside **Record automatically** shows whether automatic recording
 is on. Its label also shows the capture mode selected in Settings. **Review
-meetings** opens the Processing Center and shows how many meetings need a folder.
+meetings** opens the Library. **Needs a folder** counts pending choices.
 During capture, **Show recording controls** expands and focuses the floating
 panel. For a recording held locally, choose **Review saved recording…** instead.
 
@@ -259,11 +259,12 @@ describe the duration check-in, sleep behavior and local review holds.
 
 ## Using the meeting library
 
-**Review meetings…** opens the local library. Search matches titles, participants,
-dates and folder names. **Needs attention** shows decisions and recovery work;
-folder filters narrow the view without moving files. Select a meeting to open
-**Notes**, **Transcript** or **Recording**. **View activity** separates processing,
-folder, Drive and sharing status.
+**Review meetings…** opens [Recent](recording-library.md) across the connected
+Drives and this Mac. Search by title, participant, date or folder. A meeting
+can still be processing while it needs a folder. **Needs attention** shows
+problems that need review. Select a meeting to open **Notes**, **Transcript**
+or **Actions**. Use **Processing Center** for filing, recovery and sharing.
+**View activity** there separates processing, folder, Drive and sharing status.
 
 If recorded capture metadata reports incomplete audio, new transcripts and notes
 carry one brief warning per exported artifact, including shared notes. Clean and
@@ -278,8 +279,8 @@ not perform a fresh Drive check. Eligible retries reuse saved operation identiti
 and do not repeat successful stages or approve held work.
 
 **Share notes…** opens a separate approval. Filing privately never grants attendee
-access. Calendar suggestions are tentative; they establish invitees, not who
-spoke. Closing the review preserves pending decisions. Choose **Review processing…**
+access. Calendar suggestions identify invitees. Speakers need separate evidence.
+Closing the review preserves pending decisions. Choose **Review meetings…**
 to reopen the page. Quill reuses the local session or starts a new one if the
 previous session has reached its thirty-minute limit.
 
@@ -361,7 +362,9 @@ belong in the connector's credential store, not command arguments.
 - Archive/publish return a receipt with matching job, stage, idempotency key and
   verified destination. A lost response must be reconciled before another write.
 
-Ordinary connector failures have six attempts with backoff. Transient direct
+Ordinary connector failures have six attempts with backoff. The retry delay
+starts when an attempt fails. A transfer interrupted by sleep gets the full
+delay after it reports a failure. Transient direct
 media transfers with a reserved Drive ID can continue retrying, capped at one
 hour between attempts. Successful stages are not repeated. Worker supervision
 has bounded crash recovery and never releases review or configuration holds.

@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from .drive_upload import COMBINED_TEXT_FORMAT, NATIVE_TEMPLATE_FORMAT, _hash
 from .capture_quality import notice
+from . import archive_links
 from .meeting_dates import recording_timezone
 from .meeting_title import meeting_title
 from .native_template import build_bound_payload
@@ -93,6 +94,10 @@ class _Sources:
             os.close(directory)
 
     def read(self, relative, limit=MAX_JSON_BYTES):
+        from .cloud_review import read_part
+        claimed, data = read_part(self.state, relative)
+        if claimed:
+            return data if data is None or len(data) <= limit else _INVALID
         key = str(relative)
         if key in self.cache:
             return self.cache[key]
@@ -139,7 +144,7 @@ class _Sources:
         except (ValueError, UnicodeError, RecursionError):
             return _INVALID
 
-    def rows(self, job=None, *, index=False):
+    def rows(self, job=None, *, index=False, processing=False):
         """Read one SQLite snapshot without creating a missing database."""
         path = self.state / "jobs.sqlite3"
         info = os.stat("jobs.sqlite3", dir_fd=self.fd, follow_symlinks=False)
@@ -179,7 +184,10 @@ class _Sources:
             tasks = {}
             query = "SELECT job,stage,status,settings,receipt FROM tasks" + task_filter
             if index:
-                query += (" WHERE " if job is None else " AND ") + "stage IN ('route','archive','publish')"
+                stages = "'route','archive','publish'"
+                if processing:
+                    stages += ",'processing_media','processing_notes'"
+                query += (" WHERE " if job is None else " AND ") + "stage IN (" + stages + ")"
             for row in db.execute(query, params):
                 value = dict(row)
                 try:
@@ -446,6 +454,52 @@ def _index_storage(sources, job, tasks, route, route_receipt):
     return storage, storage_status, filed_name
 
 
+def _drive_choices(tasks):
+    """Expose labels from this job's saved settings without connection details."""
+    try:
+        from .drive_destinations import _label
+        route = tasks["route"]["settings"]
+        plan = route["drive_plan"]
+        if not plan.get("processing"):
+            return {}
+        groups = [{"name": _label(plan["labels"][key]),
+                   "ids": sorted(c["id"] for c in route["companies"]
+                                 if plan["assignment"][c["id"]] == key)}
+                  for key in ("secondary", "primary")]
+        if all(g["ids"] for g in groups):
+            if all(tasks.get(k, {}).get("settings", {}).get("prepare_after_choice") is True
+                   for k in ("archive", "publish")):
+                return {"drive_choices": groups, "prepare_after_choice": True}
+            return {"drive_choices": groups}
+    except (WorkflowError, KeyError, TypeError, AttributeError, ValueError):
+        pass
+    return {}
+
+
+def _processing_folder(sources, job, tasks):
+    """Expose a link only from matching local and queued successes on this meeting."""
+    found = set()
+    try:
+        plan = tasks["route"]["settings"]["drive_plan"]
+        for name in ("processing_media", "processing_notes"):
+            task = tasks.get(name)
+            if not task or task.get("status") != "succeeded":
+                continue
+            receipt, settings = task["receipt"], task["settings"]
+            if not (settings["drive_revision"] == plan["revision"] and settings["drive_key"] == "secondary"
+                    and settings["drive_processing"] == plan["processing"]
+                    and receipt["job"] == job and receipt["stage"] == name
+                    and receipt["idempotency_key"] == job + ":" + name
+                    and receipt["settings_sha256"] == _settings_hash(settings)
+                    and _ID.fullmatch(receipt["meeting_folder_id"])
+                    and receipt == sources.json(f"results/{job}/{name}-receipt.json", 100_000)):
+                return None
+            found.add(receipt["meeting_folder_id"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return found.pop() if len(found) == 1 else None
+
+
 def _index_entry(sources, row, tasks):
     from .meeting_context import meeting_context
     job = row["id"]
@@ -481,24 +535,41 @@ def _index_entry(sources, row, tasks):
                "company_id": route["company_id"] if route else None, "folder_id": route["drive_folder_id"] if route else None,
                "folder_name": _text(route["company_name"]) if route else None,
                "storage_status": storage_status, "storage": storage}
+    summary.update(_drive_choices(tasks))
+    from .cloud_review import archived
+    cloud = archived(sources.state, job)
+    if cloud:
+        saved = cloud["summary"]
+        summary.update(cloud_only=True, local_folder=None, recording_files=[],
+                       title=_text(saved.get("title")) or filed_name or title,
+                       display_date=_text(saved.get("display_date")), recorded_at=saved.get("recorded_at"),
+                       meeting_folder_id=saved.get("meeting_folder_id"), has_saved_transcript=True)
+        return summary
     if not (title or date or files or filed_name) and storage_status not in ("filing_recorded", "partial_filing_recorded"):
         summary["has_saved_transcript"] = sources.has_saved_transcript(job)
     return summary
 
 
-def meeting_index(state):
+def meeting_index(state, *, config=None, recent=False):
     """List saved labels, visible call participants and filing receipts without reading notes, transcripts or media."""
     try:
         with closing(_Sources(state)) as sources:
-            jobs, tasks, removed = sources.rows(index=True)
+            jobs, tasks, removed = sources.rows(index=True, processing=recent)
+            links = archive_links.read_links(sources, config)
             index = {}
             for row in jobs:
                 job = row["id"]
                 if not isinstance(job, str) or not _JOB.fullmatch(job) or job in removed:
                     continue
                 try:
-                    index[job] = _index_entry(sources, row, tasks.get(job, {}))
-                except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+                    stages = tasks.get(job, {})
+                    item = _index_entry(sources, row, stages)
+                    item = archive_links.display(item, job, stages, links)
+                    if recent:
+                        from .recent_library import index_facts
+                        index_facts(item, sources, job, stages)
+                    index[job] = item
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, WorkflowError):
                     # A malformed saved row must not hide the rest of the meeting list.
                     continue
                 finally:
@@ -658,7 +729,8 @@ def _confirmed(sources, job, stage, tasks, transcript_hash, route, metadata, not
             "meeting_folder_id": meeting, "meeting_folder_name": _text(saved.get("meeting_folder_name"))}
 
 
-def _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes, transcript):
+def _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes, transcript,
+             *, playback_ticket=None):
     task = tasks.get(stage)
     result = {"status": "unknown", "file_ids": []}
     if task is None:
@@ -675,6 +747,9 @@ def _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes
     try:
         confirmed = _confirmed(sources, job, stage, tasks, transcript_hash, route, metadata, notes, transcript, journal)
         if confirmed:
+            if stage == "archive" and playback_ticket is not None:
+                from .library_cloud_audio import references
+                confirmed["_playback"] = references(job, metadata, confirmed, journal, playback_ticket)
             return confirmed
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, WorkflowError):
         pass
@@ -692,7 +767,7 @@ def _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes
     return result
 
 
-def _entry(sources, row, tasks, *, include_notes=False):
+def _entry(sources, row, tasks, *, include_notes=False, private=False, recent=False):
     job = row["id"]
     transcript, transcript_hash, transcript_text, participants = _transcript(sources, job)
     metadata = sources.json(f"recordings/{job}/meta.json", 100_000)
@@ -710,7 +785,10 @@ def _entry(sources, row, tasks, *, include_notes=False):
             transcript_text = transcript_text[:MAX_TRANSCRIPT_CHARACTERS] + "\n\n[Transcript preview shortened.]"
         participants, _ = _display_names(transcript, people, remote_microphone_owner(transcript))
     route = _route(sources, job, tasks, transcript_hash)
-    storage = {name: _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes, transcript)
+    from .cloud_review import selected as cloud_selection
+    cloud = cloud_selection(sources.state, job)
+    storage = {name: _storage(sources, job, stage, tasks, transcript_hash, route, metadata, notes, transcript,
+                               playback_ticket=cloud.ticket if recent and cloud else None)
                for name, stage in (("document", "publish"), ("media", "archive"))}
     states = [value["status"] for value in storage.values()]
     status = ("upload_uncertain" if "uncertain" in states else
@@ -727,8 +805,12 @@ def _entry(sources, row, tasks, *, include_notes=False):
             "meeting_folder_id": filed.get("meeting_folder_id"),
             "meeting_folder_name": filed.get("meeting_folder_name"),
             "storage_status": status, "storage": storage}
-    # Cloud receipts describe the filed version above. Local corrections are a
+    if cloud:
+        result.update(cloud_only=True, local_folder=None, recording_files=[],
+                      recovery_name=cloud.ticket.get("recovery_name"), check_trash=cloud.ticket.get("check_trash"))
+    # Cloud receipts describe the filed version above. Private corrections are a
     # separate derived view and cannot make an old Drive payload look current.
+    owner, display_notes = None, notes
     if transcript is not None:
         try:
             from .speaker_corrections import load_bundle
@@ -745,7 +827,8 @@ def _entry(sources, row, tasks, *, include_notes=False):
                 display_notes = attach(revised or notes, transcript, bundle)
                 if notes is not None or revised is not None:
                     notes = display_notes
-                result["speaker_corrections_local"] = bool(bundle["corrections"]["assignments"])
+                result["speaker_corrections_cloud" if cloud else "speaker_corrections_local"] = bool(
+                    bundle["corrections"]["assignments"])
             else:
                 display_notes = notes
             if reviewed or owner:
@@ -758,7 +841,17 @@ def _entry(sources, row, tasks, *, include_notes=False):
                                   microphone_owner_segments=count)
         except (ValueError, TypeError, KeyError, OSError):
             result["speaker_review_error"] = "Speaker corrections need review; original text is shown."
+            owner, display_notes = None, notes
+    if recent:
+        from .recent_library import reading
+        result["reading"] = reading(transcript, display_notes, owner, metadata,
+                                    result.get("speaker_review_error"))
+        if cloud:
+            result["_playback"] = storage["media"].pop("_playback", [])
     if include_notes:
+        result.update(_drive_choices(tasks))
+        if result.get("drive_choices"):
+            result["processing_folder_id"] = _processing_folder(sources, job, tasks)
         text = render_notes(notes, transcript) if notes is not None else None
         if text is not None and reviewed_title is not None:
             heading = re.sub(r"([\\`*_\[\]()#])", r"\\\1", reviewed_title)
@@ -766,6 +859,20 @@ def _entry(sources, row, tasks, *, include_notes=False):
         if text is not None and len(text) > MAX_NOTES_CHARACTERS:
             text = text[:MAX_NOTES_CHARACTERS] + "\n\n[Notes preview shortened.]"
         result["notes_text"] = text
+        # Never add private inputs to the index, the plugin or ordinary notes.
+        # Use only the validated, selected job and its current local corrections.
+        if private and notes is not None and transcript is not None and not result.get("speaker_review_error"):
+            from .inference import saved_profile
+            if saved_profile(tasks.get("notes", {}).get("settings", {})):
+                from .commitments import rows
+                people = effective_attributions(transcript, notes, microphone_owner=owner)
+                mic = remote_microphone_owner(transcript) or owner
+                result["steps"] = rows(notes, transcript, microphone_owner=owner)
+                result["coaching_source"] = {
+                    "incomplete": notice(transcript) is not None,
+                    "segments": [{"speaker": segment_name(segment, people, mic), "text": segment["text"],
+                                  "start_ms": segment["start_ms"], "end_ms": segment.get("end_ms"),
+                                  "source": segment.get("source")} for segment in transcript["segments"]]}
     return result
 
 
@@ -790,7 +897,7 @@ def early_folder_choice(state, job):
     return None
 
 
-def meeting_detail(state, job):
+def meeting_detail(state, job, *, private=False, config=None, recent=False):
     """Read one existing meeting, with notes rendered from validated sources.
 
     Only the selected job's content is opened. Missing, removed, invalid, or
@@ -811,7 +918,16 @@ def meeting_detail(state, job):
         row = next((row for row in jobs if row["id"] == job), None)
         if row is None:
             return None
-        return _entry(sources, row, all_tasks.get(job, {}), include_notes=True)
+        from .cloud_review import Unavailable, open_review
+        try:
+            with open_review(state, job, config):
+                stages = all_tasks.get(job, {})
+                item = _entry(sources, row, stages, include_notes=True, private=private, recent=recent)
+                return archive_links.display(item, job, stages, archive_links.read_links(sources, config))
+        except Unavailable as error:
+            item = _index_entry(sources, row, all_tasks.get(job, {}))
+            item.update(cloud_error=str(error), notes_text=None, transcript_text=None, local_folder=None)
+            return item
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
             RecursionError, sqlite3.Error, WorkflowError):
         return None
@@ -819,7 +935,7 @@ def meeting_detail(state, job):
         sources.close()
 
 
-def meeting_library(state):
+def meeting_library(state, *, config=None):
     """Return metadata keyed by queued job; never create missing state.
 
     storage_status: saved_in_drive, partly_saved, upload_uncertain,
@@ -837,12 +953,19 @@ def meeting_library(state):
         except (OSError, ValueError, sqlite3.Error):
             return {}
         library = {}
+        links = archive_links.read_links(sources, config)
         for row in jobs:
             job = row["id"]
             if not isinstance(job, str) or not _JOB.fullmatch(job) or job in removed:
                 continue
             try:
-                library[job] = _entry(sources, row, all_tasks.get(job, {}))
+                from .cloud_review import archived
+                if archived(state, job):
+                    library[job] = dict(_index_entry(sources, row, all_tasks.get(job, {})), transcript_text=None)
+                else:
+                    stages = all_tasks.get(job, {})
+                    item = _entry(sources, row, stages)
+                    library[job] = archive_links.display(item, job, stages, links)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, WorkflowError):
                 # A damaged historical record must not hide unrelated meetings
                 # or turn uncertain cloud evidence into a local-only claim.

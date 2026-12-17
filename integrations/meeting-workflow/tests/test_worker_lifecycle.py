@@ -18,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from quill_workflow.pipeline import Queue, atomic_json
+from quill_workflow.routing import RoutingReviews
 
 spec = importlib.util.spec_from_file_location("lifecycle_workflow", ROOT / "workflow.py")
 workflow = importlib.util.module_from_spec(spec)
@@ -268,14 +269,25 @@ class WorkerLifecycleTests(unittest.TestCase):
                 self.assertFalse(self.running(pids[key]), key + " survived the worker's cleanup")
             self.assertFalse(Path(pids["cwd"]).exists(), "Adapter finally did not remove its private model workspace")
             task = self.tasks(job)[stage]
-            self.assertEqual((task["status"], task["attempts"]), ("running" if interrupt else "retry", 1))
+            self.assertEqual(task["attempts"], 1)
             self.assertIsNone(task["receipt"])
             self.assertFalse((self.queue.state / "results" / job / (stage + "-receipt.json")).exists())
             with (self.queue.state / "worker.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if interrupt:
+                self.assertEqual(task["status"], "running")
                 self.queue.recover(now=100)
                 self.assertEqual((self.tasks(job)[stage]["status"], self.tasks(job)[stage]["next_attempt"]), ("retry", 100))
+            elif stage == "route":
+                self.assertEqual(task["status"], "held")
+                review, = RoutingReviews(self.queue.state).pending()
+                self.assertEqual(review["job"], job)
+                self.assertIsNone(review["suggestion"])
+                self.assertIsNone(review["approved_route"])
+                self.assertEqual(review["suggestion_issue"], "unavailable")
+                self.assertFalse(self.queue.has_work())
+            else:
+                self.assertEqual(task["status"], "retry")
         finally:
             if worker.poll() is None:
                 worker.terminate()

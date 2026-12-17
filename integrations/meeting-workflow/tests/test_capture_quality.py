@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from quill_workflow.capture_quality import NOTICE, validated_quality
+from quill_workflow.capture_quality import NOTICE, TRANSCRIPTION_NOTICES, validated_quality
 from quill_workflow.codex_notes import correction_prompt
 from quill_workflow.meeting_document import build_document, render_document
 from quill_workflow.native_template import build_payload, verify_document
@@ -69,6 +69,22 @@ class CaptureQualityTests(unittest.TestCase):
             if not include_sources:
                 self.assertNotIn("00:01", markdown)
         self.assertEqual((self.notes, self.transcript), before)
+
+    def test_missing_transcription_is_distinct_from_capture_and_speaker_status(self):
+        for has_capture_issue in (True, False):
+            transcript = dict(self.transcript, transcription_failed_sources=["system"])
+            if not has_capture_issue:
+                del transcript["capture_quality"]
+            markdown = render_notes(self.notes, transcript)
+            self.assertEqual(markdown.count(TRANSCRIPTION_NOTICES["system"]), 1)
+            self.assertEqual(markdown.count(NOTICE), int(has_capture_issue))
+            prompt = json.loads(correction_prompt("skill", transcript, "draft", "error"))
+            self.assertEqual(prompt["untranscribed_source"], "system")
+            native = build_payload(self.notes, transcript, self.metadata, self.route)
+            self.assertEqual(json.dumps(native).count(TRANSCRIPTION_NOTICES["system"]), 1)
+        for bad in ([], ["system", "mic"], "system", ["untrusted message"]):
+            with self.assertRaises(WorkflowError):
+                render_notes(self.notes, dict(self.transcript, transcription_failed_sources=bad))
 
     def test_legacy_transcripts_remain_unwarned(self):
         transcript = dict(self.transcript)

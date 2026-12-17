@@ -42,7 +42,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _http_request(method, url, *, headers, body, timeout):
+def _http_request(method, url, *, headers, body, timeout, max_response=MAX_RESPONSE_BYTES):
     # Explicit proxy disabling avoids forwarding bearer tokens via an ambient
     # proxy. TLS certificate verification remains urllib's default.
     from urllib.request import ProxyHandler
@@ -53,8 +53,8 @@ def _http_request(method, url, *, headers, body, timeout):
     except HTTPError as error:
         response = error
     with response:
-        data = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(data) > MAX_RESPONSE_BYTES:
+        data = response.read(max_response + 1)
+        if len(data) > max_response:
             raise UploadRetryable("Drive returned an oversized response")
         return HTTPResponse(response.code, dict(response.headers), data)
 
@@ -91,9 +91,9 @@ def _session_url(url):
     return url
 
 
-def _verify_access(item, owner, reader_emails):
+def _verify_access(item, owner, reader_emails, *, expected_trashed=False):
     owners, capabilities = item.get("owners"), item.get("capabilities")
-    if (item.get("trashed") is not False or item.get("driveId")
+    if (item.get("trashed") is not expected_trashed or item.get("driveId")
             or not isinstance(capabilities, dict) or capabilities.get("canShare") is not True
             or not isinstance(owners, list) or len(owners) != 1 or not isinstance(owners[0], dict)
             or owners[0].get("me") is not True
@@ -132,6 +132,9 @@ class ResumableDriveUploader:
 
     @staticmethod
     def _failure(response):
+        from .drive_issues import tag
+        if response.status == 404:
+            raise tag(UploadNeedsReview("Google Drive item is missing or inaccessible"), "missing")
         if response.status == 401:
             raise NeedsConfiguration("Google Drive upload authorization expired; reconnect the upload account")
         if response.status == 403:
@@ -139,11 +142,14 @@ class ResumableDriveUploader:
                 reasons = {item.get("reason") for item in _json(response).get("error", {}).get("errors", [])}
             except (AttributeError, TypeError, UploadRetryable):
                 reasons = set()
+            if "storageQuotaExceeded" in reasons:
+                raise tag(NeedsConfiguration("Drive storage is full"), "quota")
             if reasons & {"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "backendError"}:
                 raise UploadRetryable("Google Drive temporarily limited this upload; it will resume later")
             raise NeedsConfiguration("Google Drive refused the upload; check the upload account and access")
         if response.status in {408, 429} or response.status >= 500:
-            raise UploadRetryable("Google Drive upload was interrupted; it will resume later")
+            raise tag(UploadRetryable("Google Drive upload was interrupted; it will resume later"),
+                      "busy" if response.status == 429 else "timeout" if response.status == 408 else "offline")
         raise UploadNeedsReview("Google Drive rejected the resumable upload; review its saved state")
 
     def upload(self, *, source, file, parent, name, mime, owner, operation, save, guard, reader_emails=(),

@@ -54,6 +54,18 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(task["status"] == "held" for task in self.queue.tasks(job)))
         self.assertEqual(self.queue.run_ready(lambda *args: self.fail("External action ran")), 0)
 
+    def test_legacy_connector_cannot_file_partial_transcript_without_a_review(self):
+        self.enable("archive")
+        atomic_json(self.session / "transcript.json",
+                    {"segments": [{"text": "Only my side."}], "transcription_failed_sources": ["system"]})
+        job = self.queue.enqueue(self.session, self.config)
+        runner = ConnectorRunner(self.queue.state, ROOT / "skills/call-summary/SKILL.md")
+        runner.execute = lambda *args: self.fail("An unreviewed meeting reached the archive connector")
+        self.queue.run_ready(runner)
+        task = next(t for t in self.queue.tasks(job) if t["stage"] == "archive")
+        self.assertEqual(task["status"], "held")
+        self.assertIn("Review the recording", task["error"])
+
     def test_duplicate_hook_is_idempotent_and_originals_unchanged(self):
         before = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in self.session.iterdir()}
         first = self.queue.enqueue(self.session, self.config)
@@ -264,6 +276,21 @@ class PipelineTests(unittest.TestCase):
         self.queue.run_ready(flaky, now=500)
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.queue.tasks(job)[0]["status"], "succeeded")
+
+    def test_slow_failure_starts_retry_delay_at_completion(self):
+        self.enable("archive")
+        job = self.queue.enqueue(self.session, self.config)
+        now = [10000]
+        def slow(*args):
+            now[0] += 120
+            raise OSError("Synthetic offline transfer")
+        with patch("quill_workflow.pipeline.time.time", side_effect=lambda: now[0]):
+            self.assertEqual(self.queue.run_ready(slow), 1)
+            task = next(t for t in self.queue.tasks(job) if t["stage"] == "archive")
+            self.assertEqual(task["next_attempt"], 10150)
+            self.assertEqual(self.queue.run_ready(receipt), 0)
+            now[0] += 30
+            self.assertEqual(self.queue.run_ready(receipt), 1)
 
     def test_retries_stop_after_six_attempts(self):
         self.enable("archive")

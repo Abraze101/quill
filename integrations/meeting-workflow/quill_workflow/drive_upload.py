@@ -23,8 +23,16 @@ class UploadNeedsReview(NeedsConfiguration):
     pass
 
 
+class PendingViewerInheritance(UploadNeedsReview):
+    """A verified owner, no unexpected grants, and an incomplete approved viewer list."""
+
+
 class UploadRetryable(WorkflowError):
     pass
+
+
+class _PendingTemplateCopy(UploadRetryable):
+    drive_reason = "confirm_copy"
 
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -38,6 +46,7 @@ MAX_FILE_BYTES = 512 * 1024 * 1024
 UNKNOWN_MEETING_FOLDER = "A meeting folder write has no saved Drive ID; confirm its ownership before retrying"
 UNKNOWN_DOCUMENT = "A document import has no saved Drive ID; confirm its ownership before retrying"
 UNKNOWN_TEMPLATE_DOCUMENT = "A native template copy has no saved Drive ID; confirm its ownership before retrying"
+COPY_CONFIRMATION_SECONDS = 180
 METADATA_FIELDS = "id,name,mimeType,parents,size,webViewLink,shared,permissions,driveId,capabilities(canShare)"
 MIMES = {".caf": "audio/x-caf", ".mp4": "video/mp4", ".m4a": "audio/mp4",
          ".json": "application/json", ".md": "text/markdown", ".mkv": "video/x-matroska"}
@@ -53,8 +62,7 @@ def verified_permission_owner(permissions, shared, *, owner=None, reader_emails=
     expected = {email.casefold() for email in reader_emails}
     privacy_error = ("Drive access differs from the approved viewers" if expected else
                      "Drive destination privacy could not be verified as owner-only")
-    if (not isinstance(permissions, list) or len(permissions) != len(expected) + 1
-            or shared is not bool(expected)):
+    if not isinstance(permissions, list) or len(permissions) > len(expected) + 1 or type(shared) is not bool:
         raise UploadNeedsReview(privacy_error)
     actual_readers, actual_owner = set(), None
     for permission in permissions:
@@ -73,7 +81,12 @@ def verified_permission_owner(permissions, shared, *, owner=None, reader_emails=
             raise UploadNeedsReview(privacy_error)
     if not actual_owner or owner is not None and actual_owner.casefold() != owner.casefold():
         raise UploadNeedsReview("Drive destination owner changed or is unavailable")
-    if actual_readers != expected or actual_owner.casefold() in actual_readers:
+    if actual_owner.casefold() in actual_readers or len(permissions) != len(actual_readers) + 1:
+        raise UploadNeedsReview(privacy_error)
+    if owner and expected and (actual_readers < expected or not shared):
+        # Still a hard failure everywhere except the bounded read after a move.
+        raise PendingViewerInheritance(privacy_error)
+    if actual_readers != expected or shared is not bool(expected):
         raise UploadNeedsReview(privacy_error)
     return actual_owner
 
@@ -280,6 +293,9 @@ class DriveUploader:
         self.root_id = _id(meetings_root_id)
         self.account_link_id = account_link_id
         self.expected_owner = expected_owner
+        self.processing = self.promote = self.work_files = None
+        self.primary_reads = self.upload_auth = None
+        self.read_session = self.read_operation = None
         self.guard = guard or (lambda: None)
         self.large_upload = large_upload
         self.large_upload_preflight = large_upload_preflight
@@ -290,6 +306,10 @@ class DriveUploader:
         if not isinstance(job, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job):
             raise UploadNeedsReview("Expected a fixed meeting job ID")
         directory = self.state / "results" / job
+        if self.processing is not None:
+            directory = directory / "processing"
+            if directory.is_symlink():
+                raise UploadNeedsReview("The Processing journal must be local")
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(directory / "drive-upload.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "a") as lock:
@@ -331,7 +351,7 @@ class DriveUploader:
             if not eligible:
                 return {"prepared_bytes": 0}
             account = self.large_upload_preflight()
-            root = self._metadata(self.root_id)
+            root = self._folder_metadata(self.root_id)
             owner = self._verify_access(root, self.expected_owner, mime=FOLDER_MIME)
             if (not isinstance(account, dict) or not isinstance(account.get("email"), str)
                     or account["email"].casefold() != owner.casefold()
@@ -377,10 +397,27 @@ class DriveUploader:
         self.guard()
         return self._invoke(name, arguments)
 
+    @contextmanager
+    def verification(self):
+        if self.read_session is None:
+            yield
+            return
+        with self.read_session() as read:
+            self.read_operation = read
+            try:
+                yield
+            finally:
+                self.read_operation = None
+
     def _invoke(self, name, arguments):
         from .codex_drive_transport import DriveTimeoutError
         try:
-            result = self.invoke(name, arguments)
+            call = self.invoke
+            if self.read_operation is not None:
+                from .codex_drive_transport import STAGE_READS
+                if name in STAGE_READS:
+                    call = self.read_operation
+            result = call(name, arguments)
         except DriveTimeoutError as error:
             if self._reserved_media_retry and name in {"get_file_metadata", "search", "list_folder"}:
                 raise RecoverableUploadError("Drive upload verification timed out; it will retry later") from error
@@ -388,6 +425,13 @@ class DriveUploader:
         if not isinstance(result, dict):
             raise UploadRetryable("Drive returned an unreadable result")
         return result
+
+    def _folder_metadata(self, identity, readers=()):
+        # Known, app-created folders expose live ownership, parents and trash
+        # status directly. Full sibling listings still require the connector.
+        if self.work_files is not None:
+            return self.work_files.folder_metadata(identity, readers)
+        return self._metadata(identity)
 
     def _metadata(self, identity):
         result = self._call("get_file_metadata", {"fileId": _id(identity), "fields": METADATA_FIELDS})
@@ -408,17 +452,58 @@ class DriveUploader:
             raise UploadNeedsReview("Drive returned an unexpected file type")
         return email
 
+    def _folder_files(self, parent):
+        # Search silently omits some MIME types. Require the whole dedicated folder.
+        result = self._call("list_folder", {
+            "url": "https://drive.google.com/drive/folders/" + _id(parent), "top_k": 100})
+        rows = result.get("files")
+        if not isinstance(rows, list):
+            raise UploadRetryable("Drive folder listing returned an unreadable result")
+        if len(rows) >= 100 or result.get("next_page_token") or result.get("nextPageToken"):
+            raise UploadNeedsReview("Drive folder listing may be incomplete; no upload was repeated")
+        return rows
+
+    def _recover_template_copy(self, operations, owner, original):
+        """Identify a pristine copy only inside this job's two reserved private folders."""
+        meeting, stage = operations["meeting"], operations["stage"]
+        op = operations["file:native-template"]
+        dispatched = op.get("dispatched_at")
+        if (any(not part.get("id") or part.get("id") != part.get("reservation")
+                or part.get("state") != "verified" for part in (meeting, stage))
+                or stage["parent"] != meeting["id"] or stage["name"] != "Notes"
+                or stage["id"] != op["parent"] or op.get("state") != "dispatched"
+                or op.get("id") or "fill" in op or op.get("transport") != "codex_connector"
+                or type(dispatched) not in (int, float) or not 0 < dispatched <= time.time()):
+            raise UploadNeedsReview(UNKNOWN_TEMPLATE_DOCUMENT)
+        rows = self._folder_files(stage["id"])
+        if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("title") != op["name"]:
+            raise UploadNeedsReview(UNKNOWN_TEMPLATE_DOCUMENT)
+        item = rows[0]
+        identity = _id(item.get("id"))
+        created = item.get("created_time")
+        if (identity == original["documentId"] or not isinstance(created, str)
+                or item.get("modified_time") != created):
+            raise UploadNeedsReview(UNKNOWN_TEMPLATE_DOCUMENT)
+        try:
+            stamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            if stamp.tzinfo is None or not dispatched <= stamp.timestamp() <= min(
+                    time.time(), dispatched + COPY_CONFIRMATION_SECONDS):
+                raise ValueError
+        except (ValueError, OverflowError, OSError):
+            raise UploadNeedsReview(UNKNOWN_TEMPLATE_DOCUMENT) from None
+        self._verify(identity, stage["id"], op["name"], owner, DOCUMENT_MIME)
+        doc = self._call("get_document", {"document_id": identity})
+        revision = doc.get("revisionId")
+        if (doc.get("documentId") != identity or doc.get("title") != op["name"]
+                or doc.get("created_time") != created or doc.get("modified_time") != created
+                or not isinstance(revision, str) or not revision
+                or native_template_sha256(doc) != native_template_sha256(original)):
+            raise UploadNeedsReview(UNKNOWN_TEMPLATE_DOCUMENT)
+        return identity, revision
+
     def _find(self, parent, name, folder):
         if not folder:
-            # Search silently omits some MIME types, including application/json.
-            # List this small, dedicated stage folder so retries see all files.
-            result = self._call("list_folder", {
-                "url": "https://drive.google.com/drive/folders/" + _id(parent), "top_k": 100})
-            rows = result.get("files")
-            if not isinstance(rows, list):
-                raise UploadRetryable("Drive folder listing returned an unreadable result")
-            if len(rows) >= 100:
-                raise UploadNeedsReview("Drive folder listing may be incomplete; no upload was repeated")
+            rows = self._folder_files(parent)
             ids = []
             for row in rows:
                 if not isinstance(row, dict) or not isinstance(row.get("title"), str):
@@ -457,7 +542,7 @@ class DriveUploader:
         raise UploadNeedsReview("Drive search exceeded its bounded page limit")
 
     def _verify(self, identity, parent, name, owner, mime, size=None, *, reader_emails=()):
-        item = self._metadata(identity)
+        item = self._folder_metadata(identity, reader_emails) if mime == FOLDER_MIME else self._metadata(identity)
         self._verify_access(item, owner, parent, name, mime, reader_emails=reader_emails)
         if size is not None and str(item.get("size")) != str(size):
             raise UploadNeedsReview("Drive file size does not match the local recording")
@@ -484,7 +569,7 @@ class DriveUploader:
             identity, name = _id(part["drive_folder_id"]), part["name"]
             allowed = reader_emails if identity == route["drive_folder_id"] else ()
             self._verify(identity, parent, name, owner, FOLDER_MIME, reader_emails=allowed)
-            if identity not in self._find(parent, name, True):
+            if self.work_files is None and identity not in self._find(parent, name, True):
                 raise UploadNeedsReview("An approved destination folder is unavailable")
             ancestors[identity] = (parent, name, allowed)
             parent = identity
@@ -534,9 +619,12 @@ class DriveUploader:
                     or any(unicodedata.category(char).startswith("C") for char in document_title)):
                 raise UploadNeedsReview("A bounded combined document title is required")
         proposed_name = _folder_name(date, job, meeting_title, meeting_timezone)
-        with self._upload_directory(job) as directory:
+        with self._upload_directory(job) as directory, self.verification():
+            seed = self.promote(stage, route, proposed_name) if self.promote else None
+            # A promoted tree already has every verified file ID. Never attach
+            # an older primary-account upload session to the work account.
             preparation = (self._media_preparation(directory / PREPARATION_JOURNAL, job, source, text_format, files)
-                           if stage == "archive" else None)
+                           if stage == "archive" and not seed else None)
             path = directory / ("drive-" + stage + ".json")
             identity = {"job": job, "stage": stage, "idempotency_key": job + ":" + stage,
                         "meetings_root_id": self.root_id, "route": route, "started": started,
@@ -569,9 +657,12 @@ class DriveUploader:
                     raise UploadNeedsReview("Upload inputs or destination changed; create an explicit revision")
             else:
                 journal = {"schema_version": 1, "identity": identity, "identity_sha256": signature,
-                           "owner": None, "operations": {}, "created_at": time.time()}
+                           "owner": None, "operations": seed or {}, "created_at": time.time()}
                 atomic_json(path, journal)
 
+            if seed and (set(journal["operations"]) != set(seed) or any(
+                    saved.get("id") != seed[key]["id"] for key, saved in journal["operations"].items())):
+                raise UploadNeedsReview("The filed item IDs differ from the private Processing inventory")
             # Choose from the durable operation, not just the file's size. Old
             # connector receipts remain verifiable without new credentials.
             direct_files = [file for file in files if self._resumable_media(
@@ -611,6 +702,8 @@ class DriveUploader:
                 raise UploadNeedsReview("Saved meeting folder name is invalid")
             meeting["folder_name"] = folder_name
             if meeting["operation"] is not None:
+                if seed and meeting["operation"].get("id") != seed["meeting"]["id"]:
+                    raise UploadNeedsReview("The saved meeting differs from the Processing folder")
                 journal["operations"]["meeting"] = meeting["operation"]
 
             def save():
@@ -635,7 +728,7 @@ class DriveUploader:
                     raise
 
             self.guard()
-            root = self._metadata(self.root_id)
+            root = self._folder_metadata(self.root_id)
             owner = self._verify_access(root, meeting["owner"] or journal["owner"], mime=FOLDER_MIME)
             if self.expected_owner is not None and owner.casefold() != self.expected_owner.casefold():
                 raise UploadNeedsReview("The Meetings folder owner differs from the verified Google Drive account")
@@ -667,7 +760,13 @@ class DriveUploader:
 
             def validate_ancestors():
                 self.guard()
-                self._verify_access(self._metadata(self.root_id), owner, mime=FOLDER_MIME)
+                checks = self.work_files or self.primary_reads
+                if checks is not None:
+                    # Only paired jobs have a verified direct reader. Resolve every
+                    # ancestor afresh at the same boundaries as the serial checks.
+                    checks.verify_path(self.root_id, ancestors)
+                    return
+                self._verify_access(self._folder_metadata(self.root_id), owner, mime=FOLDER_MIME)
                 for identity, (parent, name, allowed) in ancestors.items():
                     self._verify(identity, parent, name, owner, FOLDER_MIME, reader_emails=allowed)
 
@@ -693,6 +792,8 @@ class DriveUploader:
                     revision = current.get("revisionId")
                     if not isinstance(revision, str) or not revision:
                         raise UploadNeedsReview("Native template editing requires the copied document revision")
+                    if "recovered_revision" in op and revision != op["recovered_revision"]:
+                        raise UploadNeedsReview("The recovered document changed before editing. Review its saved copy.")
                     if native_template_sha256(current) != native_template_sha256(template_document):
                         raise UploadNeedsReview("The native copy differs from the frozen template; review its saved copy")
                     try:
@@ -746,12 +847,38 @@ class DriveUploader:
                 needs_remote_id = native_doc or key == "meeting" and folder_name != _folder_name(date, job)
                 unknown_message = (UNKNOWN_TEMPLATE_DOCUMENT if native_doc and template else
                                    UNKNOWN_DOCUMENT if native_doc else UNKNOWN_MEETING_FOLDER)
+                private_copy = (native_doc and template and self.processing is not None
+                                and self.processing is self.work_files and self.account_link_id
+                                and self.expected_owner and not reader_emails and not seed
+                                and route.get("company_id") == "quill-processing")
                 # Validate parent before every mutation, including inherited
                 # access. No operation can change permissions or delete files.
                 validate_ancestors()
-                ids = self._find(parent, name, mime == FOLDER_MIME)
+                if private_copy and op["state"] == "planned" and not op.get("id"):
+                    if self._folder_files(parent):
+                        raise UploadNeedsReview("The private Notes folder contains unexpected items")
+                    ids = []
+                else:
+                    ids = self._find(parent, name, mime == FOLDER_MIME)
                 if len(ids) > 1:
                     raise UploadNeedsReview("Multiple matching Drive items need review; no duplicate was created")
+                if self.processing is not None and mime == FOLDER_MIME and not op.get("id"):
+                    if reader_emails:
+                        raise UploadNeedsReview("Processing requires an owner-only destination")
+                    if not op.get("reservation"):
+                        if ids or op["state"] != "planned":
+                            raise UploadNeedsReview("An unexpected Processing folder already exists")
+                        op["reservation"] = self.processing.reserve()
+                        op["state"] = "dispatched"
+                        save()
+                    reserved = _id(op["reservation"])
+                    if ids and ids != [reserved]:
+                        raise UploadNeedsReview("An unexpected Processing folder already exists")
+                    validate_ancestors()
+                    self.processing.create_folder(reserved, name, parent)
+                    op.update(id=reserved, state="acknowledged", acknowledged_at=time.time())
+                    save()
+                    ids = [reserved]
                 direct = file is not None and self._resumable_media(stage, file, op)
                 changed = False
                 if file and "transport" not in op:
@@ -808,16 +935,22 @@ class DriveUploader:
                     if ids != [known]:
                         raise UploadNeedsReview("Previously uploaded Drive item moved, changed name, or is unavailable")
                 elif op["state"] == "dispatched":
-                    if needs_remote_id:
+                    if private_copy:
+                        known, revision = self._recover_template_copy(journal["operations"], owner, template_document)
+                        if ids != [known]:
+                            raise UploadNeedsReview(unknown_message)
+                        op.update(state="acknowledged", recovered_revision=revision)
+                    elif needs_remote_id:
                         raise UploadNeedsReview(unknown_message)
-                    if not ids:
+                    elif not ids:
                         if key == "stage":
                             raise UploadRetryable(
                                 f'Drive has not confirmed the "{name}" folder. After automatic retries finish, '
                                 f'check the meeting folder at https://drive.google.com/drive/folders/{parent}. '
                                 f'If "{name}" is missing, create it there, then retry this meeting.')
                         raise UploadRetryable("Waiting to confirm a previous Drive write; it will not be blindly repeated")
-                    known = ids[0]
+                    else:
+                        known = ids[0]
                     op.update(id=known, reconciled=True)
                     save()
                 elif ids:
@@ -846,10 +979,14 @@ class DriveUploader:
                     try:
                         result = dispatch(op, tool, arguments)
                     except Exception as error:
+                        if private_copy and op["state"] == "dispatched":
+                            raise _PendingTemplateCopy("Waiting to verify the private Processing document") from error
                         if needs_remote_id and op["state"] == "dispatched":
                             raise UploadNeedsReview(unknown_message) from error
                         raise
                     if result.get("success") is not True or not result.get("id"):
+                        if private_copy:
+                            raise _PendingTemplateCopy("Waiting to verify the private Processing document")
                         if needs_remote_id:
                             raise UploadNeedsReview(unknown_message)
                         raise UploadRetryable("Drive write returned no confirmed file identity")
