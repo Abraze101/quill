@@ -78,10 +78,30 @@ svg { width: 16px; height: 16px; flex: none; vertical-align: middle; }
 .search input::placeholder { color: #aaaab0; }
 .search svg { width: 15px; }
 .list-head .search { margin-top: 10px; }
+#transcript-tools { margin-top: 9px; }
+#scope { min-width: 0; flex: 1; font-size: 13px; height: 32px; }
+#submit-search { min-width: 70px; justify-content: center; }
+#coverage, .hit-warning, .more-hits { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.search-group { padding: 11px 3px 13px; border-top: 1px solid var(--line); }
+.search-group > h2, .search-group > p { padding-inline: 8px; overflow-wrap: anywhere; }
+.search-group .meta { margin-top: 2px; }
+.hit-warning { color: var(--urgent); }
+.transcript-hit { width: 100%; display: block; text-align: left; font-size: 13px; padding: 8px; margin-top: 5px; }
+.transcript-hit:hover { background: var(--hover); }
+.transcript-hit[aria-current] { background: var(--selected); }
+.transcript-hit mark { background: #56462b; color: #ffe3af; border-radius: 2px; }
+.hit-head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 560; }
+.hit-head time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.excerpt { display: block; margin-top: 3px; color: var(--body); overflow-wrap: anywhere; }
 #selection, #location-info { margin-top: 9px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 #selection span { margin-right: auto; }
 .scroll { overflow-y: auto; flex: 1; min-height: 0; overscroll-behavior: contain; }
 #rows { padding: 0 9px 14px; }
+.local-folders { border-top: 1px solid var(--line); margin-top: 8px; color: var(--muted); font-size: 13px; }
+.local-folders summary { cursor: pointer; padding: 12px 10px; font-weight: 550; }
+.local-folders summary:hover { color: var(--text); }
+.local-folders p { padding: 0 10px 8px; margin: 0; }
+.local-folders .row-title { font-size: 13px; font-weight: 500; flex: 1; }
 .meeting, .drive-entry {
   display: block; text-align: left; width: 100%; margin-bottom: 3px; padding: 11px 10px;
   color: var(--text); line-height: 1.4;
@@ -97,6 +117,8 @@ svg { width: 16px; height: 16px; flex: none; vertical-align: middle; }
 .drive-entry svg:last-child { margin-left: auto; }
 .hint { padding: 17px 11px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 #reader { background: var(--paper); --measure: 820px; }
+.folder-tip { font-size: 13px; color: var(--muted); margin: 12px 0 0; overflow-wrap: anywhere; }
+.folder-tip strong { display: block; color: var(--body); font-weight: 550; }
 #heading, #tabs, #content, #find, #player { padding-inline: max(var(--pad), (100% - var(--measure)) / 2); }
 #heading { padding-top: 22px; }
 .crumb { color: var(--muted); font-size: 12.5px; min-height: 20px; flex-wrap: wrap; gap: 5px; }
@@ -179,7 +201,7 @@ dialog .tools { margin-top: 20px; }
   h2 { margin-top: 9px; }
   .tools { gap: 5px; }
   .brand { gap: 7px; }
-  #track { max-width: 103px; }
+  #track { padding-inline: 6px; flex-shrink: 0; }
   #player .line { gap: 7px; }
   #find { gap: 0; }
   #find input { font-size: 13px; }

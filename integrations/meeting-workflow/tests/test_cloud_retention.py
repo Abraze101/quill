@@ -773,6 +773,78 @@ class CloudTests(unittest.TestCase):
         self.assertTrue(self.session.is_dir())
         self.assertFalse(list(self.trash_can.iterdir()))
 
+    def padded_gaps(self, lengths=(1250, 1550, 1650, 1450, 1600)):
+        data = self.small_gap()
+        track = data["system_capture"]
+        gaps = [dict(track["interruptions"][0], start_seconds=i, end_seconds=i + frames / 48000)
+                for i, frames in enumerate(lengths, start=1)]
+        track.update(interruptions=gaps, interruption_count=len(gaps), silence_frames=sum(lengths),
+                     captured_frames=60 * 48000 - sum(lengths))
+        atomic_json(self.session / "meta.json", data)
+        return data
+
+    def test_repeated_padded_gaps_verify_once_with_warning_on_personal_drive(self):
+        from quill_workflow.capture_quality import NOTICE
+        self.padded_gaps()
+        self.prepare("general")
+        ticket = self.finish()
+        self.assertEqual(ticket["phase"], "cloud", ticket)
+        self.assertFalse(ticket["check_trash"])
+        self.assertNotIn("reviewed_gap", ticket)
+        self.assert_saved()
+        self.assertIn(NOTICE, meeting_detail(self.state, self.job, config=self.path)["transcript_text"])
+        self.assertEqual(self.finish(), ticket)
+        self.assertEqual(self.reservations, ["primary"])
+        self.assertFalse(self.trashed)
+
+    def test_repeated_padded_gaps_do_not_relax_cloud_checks(self):
+        self.padded_gaps()
+        self.prepare()
+        self.work.items[self.uploads[0][1]]["media"]["md5Checksum"] = "f" * 32
+        self.assertEqual(self.finish()["issue"], "media")
+        self.assertTrue(self.session.exists())
+        self.assertFalse(list(self.trash_can.iterdir()))
+
+    def test_combined_gap_budget_in_frames(self):
+        from quill_workflow.capture_quality import brief_system_gap
+        for lengths, allowed in (((2400,) * 5, True), ((2000,) * 6, True),
+                                 ((2400, 2401), False), ((2400,) * 5 + (1,), False),
+                                 ((100,) * 48, True), ((100,) * 49, False)):
+            with self.subTest(lengths=lengths):
+                data = self.padded_gaps(lengths)
+                self.assertEqual(brief_system_gap(self.transcript, data), allowed)
+
+    def test_multiple_gaps_over_budget_keep_local_without_upload(self):
+        self.padded_gaps((2000,) * 5 + (2001,))
+        self.prepare()
+        self.assertEqual(self.finish()["issue"], "partial")
+        self.assertTrue(self.session.is_dir())
+        self.assertFalse(self.reservations or list(self.trash_can.iterdir()))
+
+    def test_every_interruption_needs_complete_matching_evidence(self):
+        from quill_workflow.capture_quality import brief_system_gap
+        data = self.padded_gaps((1200, 1200))
+        system = data["system_capture"]
+        a, b = system["interruptions"]
+        for change in (
+                dict(interruptions=[a, dict(b, reason="device_change")]),
+                dict(interruptions=[a, dict(b, silence_inserted=False)]),
+                dict(interruptions=[a, dict(b, end_seconds=2.02501)]),
+                dict(interruptions=[a, dict(b, start_seconds=True)]),
+                dict(interruptions=[a, dict(b, start_seconds=1.025, end_seconds=1.050)]),
+                dict(interruptions=[a, dict(b, start_seconds=1.02, end_seconds=1.045)]),
+                dict(interruptions=[a, a]), dict(interruptions=[b, a]),
+                dict(interruptions=[a, None]), dict(interruption_count=3),
+                dict(interruption_count=True), dict(error="capture failed"),
+                dict(captured_frames=system["captured_frames"] + 1, silence_frames=2399)):
+            with self.subTest(change=change):
+                self.assertFalse(brief_system_gap(self.transcript, dict(data, system_capture=dict(system, **change))))
+        no_coverage = dict(system, capture_start_offset_seconds=58)
+        self.assertFalse(brief_system_gap(self.transcript, dict(data, system_capture=no_coverage)))
+        invalid_mic = dict(data["mic_capture"], interruptions=[a], interruption_count=1)
+        self.assertFalse(brief_system_gap(self.transcript, dict(data, mic_capture=invalid_mic)))
+        self.assertFalse(brief_system_gap(dict(self.transcript, transcription_failed_sources=["mic"]), data))
+
     def test_brief_gap_needs_consistent_frame_counts_and_uninterrupted_microphone(self):
         from quill_workflow.capture_quality import brief_system_gap
         import copy

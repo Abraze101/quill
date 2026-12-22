@@ -1666,7 +1666,8 @@ class ConnectorRunner:
         receipt["input_sha256"] = source_hash
         reviews = RoutingReviews(self.state)
         try:
-            previous = reviews.bind_early_decision(job, source, frozen["companies"])
+            plan = frozen.get("drive_plan")
+            previous = reviews.bind_early_decision(job, source, frozen["companies"], drive_plan=plan)
             if previous is None:
                 staging = Path(tempfile.mkdtemp(prefix="route-", dir=result_dir))
                 try:
@@ -1697,12 +1698,12 @@ class ConnectorRunner:
                     reviews.propose(job, source, frozen["companies"], suggestion,
                                     review_required=frozen["review_required"],
                                     auto_file_explicit_companies=frozen["auto_file_explicit_companies"],
-                                    allow_manual_fallback=True)
+                                    allow_manual_fallback=True, drive_plan=plan)
                 except (WorkflowError, RoutingError, OSError, ValueError):
                     self.require_processing(job)
                     if transcript_path.read_bytes() != source:
                         raise
-                    decided = reviews.bind_early_decision(job, source, frozen["companies"])
+                    decided = reviews.bind_early_decision(job, source, frozen["companies"], drive_plan=plan)
                     if not decided or decided["decision_source"] != "user":
                         raise
                 finally:

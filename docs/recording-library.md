@@ -15,6 +15,11 @@ internet connection for that step.
   Create collections and use **Select** to assign recordings. Collections
   store labels and references on the Mac. Changing one leaves the recording
   files, Drive folders and permissions alone.
+- **Local folders** at the bottom of Recent and On This Mac groups finished
+  folders without a meeting in the index. Expand it to see the recording
+  controls for a folder. If Quill cannot verify the folder, it keeps the files
+  in place and explains why removal is unavailable. Active processing and
+  interrupted removals stay visible in the main list.
 - Expand a Drive to check its folders. Open a folder to check its children.
   **Refresh Library** checks the open branch again. A path beside **Filed to**
   comes from a saved receipt. The time beside a Drive folder shows when Quill
@@ -26,6 +31,34 @@ share one Recent row. On a fresh Mac with the accounts configured, you can
 browse Drive folders and open accessible recordings and documents in Drive.
 Recent and in-app transcripts depend on this Mac's records. A matching title
 alone cannot reconstruct them.
+
+## Search across transcripts
+
+Choose **Search transcripts** or press **Command-Shift-F**. Enter words or a
+speaker name and press Return. Choose all meetings, transcripts available
+on this Mac, or meetings filed in one connected Drive. The ordinary **Find
+a meeting** field still filters the current list without opening transcripts.
+
+Results group matching lines by meeting and show up to three examples.
+Open a result to see the matching line and use the arrows beside the search
+field to see the rest. Quill positions the player on the matching channel
+when available. Press Play to listen. A partial transcript can only return
+words Quill captured.
+
+Quill searches the text and displayed speaker names, including corrections.
+Search ignores capitalization, accents and most punctuation. It can match
+a phrase split across two consecutive lines from the same speaker and
+channel with a gap of up to 1.5 seconds. Notes and private coaching stay
+outside the search.
+
+Results appear as each check finishes. Quill searches this Mac while it
+checks up to two Drive-only meetings at once. Each check uses the meeting’s
+verified account. Local matches stay above Drive matches, with the most
+recent meetings first in each group. **Stop** keeps results already shown.
+Unavailable meetings are counted separately. Refresh the Library and search
+again after reconnecting or editing a transcript. Quill reads matching text
+on demand and keeps no transcript search index on disk. Searching never
+downloads audio. Only meetings known to this Mac can appear in results.
 
 ## Read and play
 
@@ -72,6 +105,15 @@ export includes the full transcript and its warnings. Exporting creates a
 separate local file.
 
 ## Processing Center and fallback
+
+Open **Settings → Review processing…** to go straight to the Processing
+Center. **Review meetings…** in the feather menu still opens Recent.
+Both commands use the same local review session.
+
+If the feather stops responding, open Quill from Applications and choose
+**Settings → Diagnostics → Restore menu bar icon**. This reconnects the
+menu without restarting Quill or changing a recording. Quill also
+reconnects after wake or a display change once the menu is closed.
 
 **Review meeting** opens the selected meeting in Processing Center. Filing,
 sharing, retry, removal and coaching still use their existing confirmation

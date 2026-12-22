@@ -106,26 +106,32 @@ export class Player {
       source: this.track.source, signature: this.signature};
   }
 
-  setup(path, data, resume) {
+  setup(path, data, resume, turn) {
     this.tracks = data.tracks;
     if (!this.tracks.length) return;
     this.path = path;
     this.signature = JSON.stringify([path, this.tracks, data.duration]);
     this.length = (data.duration || 0) * 1000;
     const keep = resume && resume.signature === this.signature;
-    this.track = (keep && this.tracks.find(t => t.source === resume.source)) || this.tracks[0];
+    const target = turn && this.tracks.find(t => t.source === turn.source);
+    this.track = target || (keep && this.tracks.find(t => t.source === resume.source)) || this.tracks[0];
     $("track").replaceChildren(...this.tracks.map(t => {
       const opt = el("option", "", label(t.source));
       opt.value = t.source;
       return opt;
     }));
     $("track").value = this.track.source;
-    if (keep) {
+    if (target) {
+      // Position the controls only. Don't fetch media until the user presses Play.
+      this.pending = Math.max(target.offset, turn.start);
+      this.positioned = true;
+    } else if (keep) {
       this.pending = resume.position;
       this.positioned = resume.positioned;
     }
     $("player").hidden = false;
     this.hint();
+    if (turn && !target) this.report("This line has no matching audio track. Choose a playable line to listen.");
     this.render();
   }
 

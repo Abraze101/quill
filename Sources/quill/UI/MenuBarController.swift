@@ -27,7 +27,11 @@ struct MenuBarOptions {
 final class MenuBarController {
     enum Layout { case statusItem, application }
     let menu: NSMenu
-    private let statusItem: NSStatusItem?
+    private(set) var statusItem: NSStatusItem?
+    private var screenIDs: [UInt32] = []
+    private var reconnectAfter: TimeInterval?
+    private var nextRepairAllowed: TimeInterval = 0
+    private var lastIndicator: (title: String, warning: Bool, recording: Bool, description: String)?
     private let showControls: NSMenuItem
     private let transcriptionLabel: NSMenuItem
     private let cancelTranscriptionItem: NSMenuItem
@@ -77,10 +81,6 @@ final class MenuBarController {
 
     init(menu: NSMenu = NSMenu(), layout: Layout = .statusItem) {
         self.menu = menu
-        statusItem = layout == .statusItem ? NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength) : nil
-
-        statusItem?.autosaveName = "QuillRecordingStatus"
-
         menu.autoenablesItems = false
 
         transcriptionLabel = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -182,8 +182,11 @@ final class MenuBarController {
                          .separator(), settings, updates, .separator(), quit] {
                 menu.addItem(item)
             }
-            statusItem?.menu = menu
             menu.delegate = menuDelegate
+            attachStatusItem()
+            screenIDs = Self.currentScreens()
+            NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
+                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         }
         menuDelegate.onWillOpen = { [weak self] in
             guard let self else { return }
@@ -194,13 +197,70 @@ final class MenuBarController {
         }
         menuDelegate.onDidClose = { [weak self] in self?.menuIsTracking = false }
 
-        if let button = statusItem?.button {
-            let image = Self.featherImage()
-            image?.isTemplate = true
-            button.image = image
-            button.imagePosition = .imageLeft
-            button.setAccessibilityLabel("Quill recording controls")
+        refresh()
+    }
+
+    private func attachStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.autosaveName = "QuillRecordingStatus"
+        item.menu = menu
+        statusItem = item
+        lastIndicator = nil
+        guard let button = item.button else { return }
+        let image = Self.featherImage() ?? NSImage(systemSymbolName: "mic", accessibilityDescription: nil)
+        image?.isTemplate = true
+        button.image = image
+        button.font = .systemFont(ofSize: 11, weight: .semibold)
+        button.imagePosition = .imageLeft
+        button.setAccessibilityLabel("Quill recording controls")
+    }
+
+    private static func currentScreens() -> [UInt32] {
+        NSScreen.screens.compactMap {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
         }
+    }
+
+    @objc private func screensChanged() {
+        let screens = Self.currentScreens()
+        guard screens != screenIDs else { return }
+        screenIDs = screens
+        scheduleMenuReconnect()
+    }
+
+    // The menu host may be replaced independently of the recorder. Let
+    // display changes settle before reconnecting the existing commands.
+    func scheduleMenuReconnect(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard statusItem != nil else { return }
+        reconnectAfter = now + 2
+    }
+
+    func checkMenuConnection(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let item = statusItem, !menuIsTracking else { return }
+        guard item.isVisible else { reconnectAfter = nil; return }
+        if let deadline = reconnectAfter {
+            guard now >= deadline else { return }
+        } else {
+            guard now >= nextRepairAllowed, item.menu !== menu || item.statusBar == nil
+                    || item.button?.window == nil || item.button?.isEnabled != true else { return }
+        }
+        restoreMenuBarIcon(now: now)
+    }
+
+    func restoreMenuBarIcon(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let old = statusItem else { return }
+        // Only the explicit Settings action can reach this branch. A host
+        // that disappeared while tracking may never send menuDidClose.
+        if menuIsTracking {
+            menu.cancelTrackingWithoutAnimation()
+            menuIsTracking = false
+        }
+        reconnectAfter = nil
+        nextRepairAllowed = now + 60
+        old.menu = nil
+        NSStatusBar.system.removeStatusItem(old)
+        attachStatusItem()
+        statusItem?.isVisible = true
         refresh()
     }
 
@@ -287,12 +347,17 @@ final class MenuBarController {
         transcriptionRetryItem.isEnabled = options.transcriptionRetryEnabled && !options.transcriptionRetryInFlight
         let needsAttention = statusSnapshot?.needsAttention == true || options.processingNeedsAttention
         let busy = statusSnapshot?.phase == .starting || statusSnapshot?.phase == .stopping
-        statusItem?.button?.title = changingPause ? " …" : paused ? (needsAttention ? " Paused !" : " Paused") : needsAttention ? (isRecording ? " REC !" : " !")
+        guard let button = statusItem?.button else { return }
+        let title = changingPause ? " …" : paused ? (needsAttention ? " Paused !" : " Paused") : needsAttention ? (isRecording ? " REC !" : " !")
             : isRecording ? " REC" : busy ? " …" : ""
-        statusItem?.button?.font = .systemFont(ofSize: 11, weight: .semibold)
-        statusItem?.button?.contentTintColor = needsAttention || paused || changingPause ? .systemOrange : isRecording ? .systemRed : nil
-        statusItem?.button?.toolTip = "Quill — \(captureStatus)"
-        statusItem?.button?.setAccessibilityValue(captureStatus)
+        let warning = needsAttention || paused || changingPause
+        let indicator = (title, warning, isRecording, captureStatus)
+        if let lastIndicator, lastIndicator == indicator { return }
+        lastIndicator = indicator
+        if button.title != title { button.title = title }
+        button.contentTintColor = warning ? .systemOrange : isRecording ? .systemRed : nil
+        button.toolTip = "Quill — \(captureStatus)"
+        button.setAccessibilityValue(captureStatus)
     }
 
     /// Show transcription progress/failure as a second status line in the

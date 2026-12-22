@@ -441,9 +441,12 @@ def _identity_form(server, record):
 
 
 def _folder_body(server, record, groups=None):
+    from .folder_suggestions import hint
     body = ''
     suggestion = record.get("suggestion")
     partial = record.get("untranscribed_source")
+    tip = hint(server.review_state, record["job"], record) if record.get("folder_context") and not partial else None
+    current = None
     if partial:
         if partial not in ("mic", "system"):
             return '<p role="alert">Check the partial transcript before filing. Reopen the meeting to try again.</p>'
@@ -452,20 +455,25 @@ def _folder_body(server, record, groups=None):
         if previous:
             body += '<p>Your earlier choice was ' + _escape(previous) + '. Confirm the folder after reviewing the transcript.</p>'
     elif suggestion:
-        suggested = next((company["name"] for company in record["companies"]
-                          if company["id"] == suggestion["company_id"]), "Needs your choice")
-        body = '<div class="suggestion"><p class="suggestion-title"><strong>Suggested folder:</strong> ' + _escape(suggested) + '</p>'
-        body += '<p>' + _escape(suggestion["reason"]) + '</p></div>'
-        if suggestion["ambiguous"]:
-            body += '<p class="muted">The destination is unclear. Review the notes and choose a folder.</p>'
+        if tip:
+            current = tip["id"]
+        elif not suggestion["ambiguous"] and suggestion["confidence"] in ("medium", "high") and suggestion["evidence"]:
+            current = suggestion["company_id"]
+        suggested = next((company["name"] for company in record["companies"] if company["id"] == current), None)
+        if suggested:
+            body = '<div class="suggestion"><p class="suggestion-title"><strong>Suggested folder:</strong> ' + _escape(suggested) + '</p>'
+            body += '<p>' + _escape(tip["reason"] if tip else suggestion["reason"]) + '</p></div>'
+        else:
+            body = '<p class="muted">The destination is unclear. Review the notes and choose a folder.</p>'
     elif record.get("status") == "pending":
         reason = ("Quill could not verify the suggested folder." if record.get("suggestion_issue") == "invalid_output"
                   else "The automatic folder suggestion was unavailable.")
         body += '<p class="muted">' + reason + ' Choose where to file this meeting.</p>'
     body += _identity_form(server, record)
     def radio(company, label):
+        badge = '<small class="muted">Suggested</small>' if company["id"] == current else ''
         return ('<label class="folder-choice"><input type="radio" required name="company_id" value="'
-                + _escape(company["id"]) + '"><span>' + label + '</span></label>')
+                + _escape(company["id"]) + '"><span>' + label + '</span>' + badge + '</label>')
     choices = record["companies"]
     if groups:
         if sorted(c["id"] for c in choices) != sorted(i for g in groups for i in g["ids"]):
@@ -473,12 +481,12 @@ def _folder_body(server, record, groups=None):
         for group in groups:
             items = [c for c in choices if c["id"] in group["ids"]]
             body += '<fieldset class="folder-picker"><legend>' + _escape(group["name"]) + ' Drive</legend>'
-            body += folder_list(items, radio) + '</fieldset>'
+            body += folder_list(items, radio, current) + '</fieldset>'
         body += ('<p class="muted">Choosing ' + _escape(groups[1]["name"])
                  + ' makes a separate copy. The private original stays in '
                  + _escape(groups[0]["name"]) + ' Processing.</p>')
     else:
-        body += '<fieldset class="folder-picker"><legend>Meeting folder</legend>' + folder_list(choices, radio) + '</fieldset>'
+        body += '<fieldset class="folder-picker"><legend>Meeting folder</legend>' + folder_list(choices, radio, current) + '</fieldset>'
     label = "File with partial transcript" if partial else "Use this folder"
     body += '<div><button name="action" value="approve">' + label + '</button>'
     if groups:
@@ -600,7 +608,7 @@ def _listed_meeting(saved):
 def _review_entries(server, selected=None, options=None, *, notes_tab=True, opened_files=None, index=None):
     if options is None:
         options = server.action_summaries() if server.action_summaries else _live_options(server)
-    routing = options["routing"]
+    routing = dict(options["routing"])
     sources = _meeting_sources(options)
     config = getattr(server, "cloud_config", None)
     view = {"config": config} if config else {}
@@ -622,6 +630,16 @@ def _review_entries(server, selected=None, options=None, *, notes_tab=True, open
         if server.action_summaries:
             current = _live_options(server, chosen)
             live_source = _meeting_sources(current).get(chosen)
+            # A directory can be listed from its metadata yet fail the stricter
+            # removal checks. Keep its own page only if the same directory is
+            # still present. A missing or replaced folder never inherits controls.
+            if (not live_source and chosen.startswith("local-") and chosen not in library
+                    and sources[chosen].get("deletion", {}).get("available")):
+                checked = next((d for d in current["deletion"] if d["job"] == chosen), None)
+                if checked and not checked.get("available"):
+                    live_source = {"processing": [], "deletion": dict(
+                        job=chosen, title=checked.get("title"), available=False,
+                        detail="Quill couldn’t verify this folder for removal. The files are unchanged.")}
             if live_source or _listed_meeting(library.get(chosen, {})):
                 sources[chosen] = live_source or {"processing": []}
                 routing[chosen] = current["routing"].get(chosen)
@@ -867,6 +885,11 @@ def _review_entries(server, selected=None, options=None, *, notes_tab=True, open
                         message += " Look for “" + name + "”."
                     entry["recording_body"] = ('<p class="muted">Recording files are in Drive. '
                                                + _escape(message) + '</p>')
+        if (isinstance(job, str) and job.startswith("local-") and job not in library and deletion
+                and not (deletion_pending or cancellation or processing or record or sharing or source.get("resume"))):
+            text = "This folder has no indexed transcript or verified playback in the Library."
+            entry.update(folder_only=True, status="Local folder", detail=text,
+                         recording_body='<p class="muted">' + text + '</p>')
         entries.append(entry)
     return sorted(entries, key=lambda entry: entry["priority"])
 
@@ -877,7 +900,8 @@ def _reviews_page(server, notice=None, selected=None, **navigation):
         entries = _review_entries(server, selected, options, notes_tab=navigation.get("tab", "notes") == "notes",
                                   opened_files=opened_files)
         for entry in entries:
-            if server.speaker_options and server.on_speaker and not entry.get("cloud_error"):
+            if (server.speaker_options and server.on_speaker and not entry.get("cloud_error")
+                    and not entry.get("folder_only")):
                 entry["speakers_available"] = True
                 if entry["selection"] == selected and navigation.get("tab") == "speakers":
                     entry["speaker_body"] = _speaker_panel(server, entry["job"])

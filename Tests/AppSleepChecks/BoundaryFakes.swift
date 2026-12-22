@@ -230,6 +230,11 @@ final class MenuBarController {
     var onStopRecording: ((String, Int?) -> Void)?
     var onDiscardRecording: ((String, Int?) -> Void)?
     var onPauseRecording: ((String, Int, Bool) -> Void)?
+    private(set) var reconnects = 0
+    private(set) var restores = 0
+    func restoreMenuBarIcon() { restores += 1 }
+    func scheduleMenuReconnect() { reconnects += 1 }
+    func checkMenuConnection() {}
     func update(recording: Bool, elapsed: String?) {}
     func updateOptions(_ options: MenuBarOptions) {}
     func updateStatus(_ snapshot: RecordingStatusSnapshot) {}
@@ -269,6 +274,7 @@ final class SettingsWindowController {
     var onChooseDriveAccount: (() -> Void)?
     var onSetupNotes: (() -> Void)?
     var onReviewProcessing: (() -> Void)?
+    var onRestoreMenuBarIcon: (() -> Void)?
     var onRetryTranscriptions: (() -> Void)?
     var onWarningHistory: (() -> Void)?
     var onNotesChange: ((Bool) -> Void)?

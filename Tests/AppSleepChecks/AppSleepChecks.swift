@@ -173,6 +173,9 @@ extension AppController {
             precondition(Fixture.micStops == 1, "Repeated sleep double-stopped capture")
             try await waitFor { Fixture.systemStops == 1 }
             Fixture.center.post(name: NSWorkspace.didWakeNotification, object: nil)
+            precondition(app.menuBar.reconnects == 1 && app.applicationMenus.reconnects == 0)
+            app.settings.onRestoreMenuBarIcon?()
+            precondition(app.menuBar.restores == 1 && app.applicationMenus.restores == 0)
             precondition(app.phase == .stopping, "Wake revived recording before cleanup")
             precondition(app.recordingControls.snapshot.elapsed == shownElapsed, "Wake resumed the timer")
             Fixture.stopGate.release()

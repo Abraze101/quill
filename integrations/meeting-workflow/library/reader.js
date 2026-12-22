@@ -1,5 +1,6 @@
 import {$, el, icon, button, link, date, timestamp, request, notify} from "./ui.js";
 import {Player} from "./player.js";
+import {fold, highlight, lineMatches} from "./search.js";
 
 const tabs = ["Notes", "Transcript", "Actions"];
 const chunk = 160;
@@ -34,6 +35,7 @@ export class Reader {
     this.abort?.abort();
     this.entry = this.data = this.index = this.abort = null;
     this.playing = this.cited = this.marked = null;
+    this.normalized = this.results = this.lastQuery = this.preferred = null;
     this.lines = this.more = this.location = null;
     $("notice").hidden = true;
     this.player.reset();
@@ -66,17 +68,32 @@ export class Reader {
       const data = await request(index.revision + "/meeting/" + entry.id, {signal});
       if (signal.aborted) return;
       if (data.pending) {
+        resume?.target?.stale();
         $("content").replaceChildren(quiet("Quill is preparing this recording. Refresh the Library to check progress."));
         return;
       }
       if (data.unavailable) throw new Error("Unavailable");
       this.data = data;
-      this.player.setup("api/" + index.revision + "/audio/" + entry.id, data, resume?.player);
+      let target;
+      if (resume?.target) {
+        const {hit, query, stale} = resume.target;
+        const turn = data.turns[hit.turn];
+        if (turn && turn.start === hit.start && turn.source === hit.source && turn.speaker.slice(0, 160) === hit.speaker &&
+            this.lookup(query).some(m => m.i === hit.turn)) {
+          target = turn;
+          this.preferred = hit.turn;
+          $("query").value = query;
+        } else stale();
+      }
+      this.player.setup("api/" + index.revision + "/audio/" + entry.id, data, resume?.player, target);
       this.drawHeading();
       this.show(this.tab);
+      if (target) this.reveal(this.marked, true);
+      else if (resume?.target) $("content").prepend(warning("The transcript changed. Search again for the latest matches."));
     } catch (error) {
       if (signal.aborted) return;
       if (error.status === 409) return this.changed();
+      resume?.target?.stale();
       if (entry.cloud) {
         this.location = null;
         this.entry = {id: entry.id, title: "Drive meeting unavailable", recorded: null};
@@ -130,6 +147,9 @@ export class Reader {
     if (m.cloud || m.filed) actions.append(this.review("recording", "Recording files"));
     $("heading").hidden = false;
     $("heading").replaceChildren(crumb, heading, el("p", "detail-meta", info.filter(Boolean).join(" · ")), actions);
+    const tip = m.needs && this.data?.folderSuggestion;
+    if (tip) $("heading").append(el("p", "folder-tip",
+      el("strong", "", "Suggested folder · " + tip.name), " ", tip.reason));
   }
 
   show(tab, focus = false) {
@@ -237,6 +257,7 @@ export class Reader {
     if (this.data.attribution) $("content").append(quiet(this.data.attribution));
     this.appendTo(0);
     this.find(0);
+    if (this.marked != null) return;
     if (this.playing != null) this.reveal(this.playing, false);
     else if (this.cited != null) this.reveal(this.cited, false);
   }
@@ -293,34 +314,48 @@ export class Reader {
     }
   }
 
+  lookup(query) {
+    const key = fold(query);
+    if (key !== this.lastQuery) {
+      if (key && !this.normalized) this.normalized = this.data.turns.map(t =>
+        ({t, words: fold(t.text), name: fold(t.speaker)}));
+      this.results = key ? lineMatches(this.normalized, key) : [];
+      this.lastQuery = key;
+    }
+    return this.results;
+  }
+
   find(direction) {
-    const q = $("query").value.trim().toLowerCase();
+    const q = $("query").value.trim();
     const turns = this.data.turns;
     if (this.marked != null && this.lines.children[this.marked]) {
       const previous = this.lines.children[this.marked];
       previous.classList.remove("match");
       previous.lastChild.textContent = turns[this.marked].text;
+      previous.querySelector("strong").textContent = turns[this.marked].speaker;
+      const next = previous.nextElementSibling;
+      if (next?.querySelector("mark")) next.lastChild.textContent = turns[this.marked + 1].text;
     }
     this.marked = null;
-    const matches = [];
-    if (q) turns.forEach((t, i) => {
-      if (t.text.toLowerCase().includes(q) || t.speaker.toLowerCase().includes(q)) matches.push(i);
-    });
+    const matches = this.lookup(q);
     $("next").disabled = $("previous").disabled = !matches.length;
     if (!matches.length) {
       $("matches").textContent = q ? "No matches" : "";
       return;
     }
-    this.match = direction ? (this.match + matches.length + direction) % matches.length : 0;
-    this.marked = matches[this.match];
+    this.match = direction ? (this.match + matches.length + direction) % matches.length :
+      Math.max(0, matches.findIndex(m => m.i === this.preferred));
+    const hit = matches[this.match];
+    this.preferred = this.marked = hit.i;
+    if (hit.rest && this.rendered <= hit.i + 1) this.appendTo(hit.i + 1);
     this.reveal(this.marked, false);
     $("matches").textContent = (this.match + 1) + "/" + matches.length;
     const line = this.lines.children[this.marked];
     line.classList.add("match");
-    const value = turns[this.marked].text;
-    const start = value.toLowerCase().indexOf(q);
-    if (start >= 0) line.lastChild.replaceChildren(value.slice(0, start),
-      text("mark", value.slice(start, start + q.length)), value.slice(start + q.length));
+    const turn = turns[hit.i];
+    if (hit.speaker) highlight(line.querySelector("strong"), turn.speaker, hit.start, hit.length);
+    else highlight(line.lastChild, turn.text, hit.start, hit.length);
+    if (hit.rest) highlight(line.nextElementSibling.lastChild, turns[hit.i + 1].text, 0, hit.rest);
   }
 
   export() {

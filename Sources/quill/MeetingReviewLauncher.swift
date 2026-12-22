@@ -4,10 +4,13 @@ import Foundation
 /// A browser tab can close while its review server is still serving the same URL.
 @MainActor
 final class MeetingReviewLauncher {
+    enum Destination { case library, processing }
+
     private struct Session {
         let command: [String]
         let child: Process
         let managed: Bool
+        var destination: Destination
         var url: URL?
     }
 
@@ -20,15 +23,17 @@ final class MeetingReviewLauncher {
         self.reportError = reportError
     }
 
-    func open(_ command: [String]) {
+    func open(_ command: [String], destination: Destination = .library) {
         guard let executable = command.first else { return }
         if let active = session, active.child.isRunning, active.command == command {
             if let url = active.url {
-                openPage(url)
+                openPage(url, destination: destination)
             } else if !active.managed {
                 reportError("Your configured meeting review command is still running.")
+            } else {
+                // Coalesce clicks during startup and honor the latest destination.
+                session?.destination = destination
             }
-            // A click during startup joins the pending open.
             return
         }
         close()
@@ -54,7 +59,7 @@ final class MeetingReviewLauncher {
             return
         }
 
-        session = Session(command: command, child: child, managed: managed)
+        session = Session(command: command, child: child, managed: managed, destination: destination)
         if let output {
             let reader = output.fileHandleForReading
             Task.detached(priority: .userInitiated) { [weak self] in
@@ -73,17 +78,20 @@ final class MeetingReviewLauncher {
     }
 
     private func ready(_ address: URL?, from child: Process) {
-        guard session?.child === child else { return }
+        guard let active = session, active.child === child else { return }
         guard let address, child.isRunning else {
             close()
             reportError("The meeting review page could not start. Try opening it again.")
             return
         }
         session?.url = address
-        openPage(address)
+        openPage(address, destination: active.destination)
     }
 
-    private func openPage(_ url: URL) {
+    private func openPage(_ address: URL, destination: Destination) {
+        // Only the verified base address is stored. The bare URL opens Recent.
+        let url = destination == .processing
+            ? address.appending(queryItems: [URLQueryItem(name: "view", value: "all")]) : address
         if !openURL(url) { reportError("Your browser could not open the meeting review page. Try again.") }
     }
 

@@ -18,9 +18,16 @@ _V2_SETUP = re.compile(r"\b(?:role[ -]?play(?:ing)?|pretend(?:ing)?|(?:let['’]
 _V2_CORRECTION = re.compile(r"\b(?:just (?:kidding|joking)|not really|(?:i (?:am|was)|i['’]m) (?:joking|kidding|pretending)|not my name|isn['’]t my name|(?:that|this|it)(?: (?:was|is)|['’]s) (?:only |just )?(?:a |an )?(?:joke|example|quote|script|role[ -]?play|fiction)|(?:my )?real name is|i misspoke|(?:that|this) (?:name|introduction) (?:was|is) (?:wrong|incorrect|fictional))\b", re.IGNORECASE)
 
 
+# Every supported introduction has one of these required phrases, even
+# after a v3 preamble. Skip the contextual regexes on ordinary speech.
+_POSSIBLE_INTRO = re.compile(r"my name is |^\s*(?:(?:hi|hello|hey),? (?:i am|i['’]m) |this is )", re.I)
+
+
 def introduction_name(text, policy=None):
     """An explicit introduction; V2 also permits a following separate clause."""
     if not isinstance(text, str) or len(text.encode("utf-8")) > 300 or "\n" in text or "\r" in text:
+        return None
+    if not _POSSIBLE_INTRO.search(text):
         return None
     if policy in ("explicit_intro_v2", "explicit_intro_v3") and (any(quote in text for quote in ('"', "“", "”"))
                                            or _V2_CORRECTION.search(text)

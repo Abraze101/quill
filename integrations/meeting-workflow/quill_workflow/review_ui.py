@@ -250,6 +250,8 @@ def _meeting_content(entry, path, navigation, tab):
     if entry.get("cleanup_status"):
         body += '<span role="status">' + escape(entry["cleanup_status"]) + '</span>'
     body += '</div></header>'
+    if entry.get("folder_only"):
+        return body + entry["recording_body"] + entry["deletion_body"] + '</div></section>'
     if entry.get("cancel_controls"):
         body += entry["cancel_controls"]
     if entry.get("processing_cancelled"):

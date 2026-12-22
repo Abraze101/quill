@@ -11,6 +11,7 @@ struct RecordingControlChecks {
         checkTranscriptionRetryMenu()
         checkTranscriptionCancellationMenus()
         checkFeatherMenu()
+        checkStatusItemRecovery()
         checkApplicationMenus()
         await checkUpdateControls()
         checkSecondarySettingsActions()
@@ -732,11 +733,93 @@ struct RecordingControlChecks {
     }
 
     @MainActor
+    static func checkStatusItemRecovery() {
+        let controller = MenuBarController()
+        let menu = controller.menu
+        guard let original = controller.statusItem, let delegate = menu.delegate else {
+            fatalError("Missing feather menu")
+        }
+        defer { if let item = controller.statusItem { NSStatusBar.system.removeStatusItem(item) } }
+        var options = MenuBarOptions()
+        options.pendingReviews = 11
+        options.reviewAvailable = true
+        options.processingNeedsAttention = true
+        controller.updateOptions(options)
+        var reviews = 0
+        var stops: [String] = []
+        controller.onReviewMeetings = { reviews += 1 }
+        controller.onStopRecording = { id, _ in stops.append(id) }
+        func send(_ title: String) {
+            let command = menu.item(withTitle: title)!
+            expect(command.isEnabled, "Command should be enabled")
+            NSApp.sendAction(command.action!, to: command.target, from: command)
+        }
+        controller.checkMenuConnection(now: 0)
+        expect(controller.statusItem === original, "Do not move a working icon")
+        original.menu = nil
+        controller.checkMenuConnection(now: 1)
+        guard let repaired = controller.statusItem else { fatalError("Missing repaired status item") }
+        expect(repaired !== original && repaired.menu === menu && original.menu == nil,
+            "An unattached menu must reconnect the existing commands once")
+        expect(repaired.button?.title == " !" && repaired.button?.image != nil, "Restore the current status and feather")
+        send("Review meetings (11 to file)…")
+        expect(reviews == 1, "Review command must still open exactly once")
+        controller.checkMenuConnection(now: 62)
+        expect(controller.statusItem === repaired, "A healthy menu stays attached")
+        func recording(_ id: String) {
+            controller.updateStatus(.init(phase: .recording, sessionID: id, elapsed: "00:01",
+                microphoneStatus: "On", systemAudioStatus: "On", videoStatus: "Off", actionRevision: 2, stopEnabled: true))
+            controller.update(recording: true, elapsed: "00:01")
+        }
+        recording("one")
+        controller.scheduleMenuReconnect(now: 63)
+        controller.scheduleMenuReconnect(now: 64)
+        controller.checkMenuConnection(now: 65)
+        expect(controller.statusItem === repaired, "Wait for a burst of screen changes to settle")
+        delegate.menuWillOpen?(menu)
+        recording("two")
+        controller.checkMenuConnection(now: 67)
+        expect(controller.statusItem === repaired, "Do not tear down an open dropdown")
+        send("Stop recording")
+        expect(stops == ["one"], "A queued reconnect must never retarget a visible Stop command")
+        delegate.menuDidClose?(menu)
+        controller.checkMenuConnection(now: 68)
+        let resumed = controller.statusItem!
+        expect(resumed !== repaired && repaired.menu == nil && resumed.menu === menu,
+            "Replace only the status item after the menu closes")
+        expect(resumed.button?.title == " REC !", "Keep the recording indicator on reconnect")
+        controller.checkMenuConnection(now: 69)
+        expect(controller.statusItem === resumed && reviews == 1 && stops == ["one"],
+            "Do not replay user actions or reconnect twice")
+        resumed.isVisible = false
+        controller.scheduleMenuReconnect(now: 70)
+        controller.checkMenuConnection(now: 74)
+        expect(!resumed.isVisible && controller.statusItem === resumed, "Automatic repair respects a hidden icon")
+        delegate.menuWillOpen?(menu) // Simulate a lost close callback.
+        controller.restoreMenuBarIcon(now: 75)
+        expect(controller.statusItem !== resumed && controller.statusItem?.isVisible == true,
+            "Manual recovery restores even a hidden status item")
+        send("Review meetings (11 to file)…")
+        expect(reviews == 2 && stops == ["one"], "No duplicate callbacks after repeated repairs")
+        let application = MenuBarController(layout: .application)
+        application.scheduleMenuReconnect(now: 76)
+        application.checkMenuConnection(now: 79)
+        application.restoreMenuBarIcon()
+        expect(application.statusItem == nil, "Application menus cannot create another feather")
+        print("Status item recovery: detached menu, display changes, held actions, visibility and manual restore passed")
+    }
+
+    @MainActor
     static func checkSecondarySettingsActions() {
         let settings = SettingsWindowController()
         let buttons = allViews(settings.window!.contentView!).compactMap { $0 as? NSButton }
         let retry = buttons.first { $0.accessibilityIdentifier() == "quill-retry-transcriptions" }!
         let warnings = buttons.first { $0.accessibilityIdentifier() == "quill-recent-warnings" }!
+        let restore = buttons.first { $0.accessibilityIdentifier() == "quill-restore-menu-icon" }!
+        var reconnects = 0
+        settings.onRestoreMenuBarIcon = { reconnects += 1 }
+        restore.performClick(nil)
+        expect(reconnects == 1, "Status repair is available in Settings independently of the feather")
         let about = buttons.first { $0.accessibilityIdentifier() == "quill-about" }!
         var retries = 0, warningOpens = 0
         settings.onRetryTranscriptions = { retries += 1 }

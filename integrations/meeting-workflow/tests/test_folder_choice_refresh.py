@@ -60,6 +60,13 @@ class FolderChoiceRefreshTests(unittest.TestCase):
     def refresh(self):
         return refresh_folder_choices(self.queue, self.config_path, self.job, self.pending["revision"])
 
+    def test_refresh_drops_context_bound_to_the_previous_map(self):
+        self.pending["folder_context"] = dict(purpose="delivery", owner=None, scope="single")
+        with self.reviews.db:
+            self.reviews._save(self.pending)
+        self.refresh()
+        self.assertNotIn("folder_context", self.reviews.get(self.job))
+
     def test_cli_refreshes_only_choices_and_supersedes_old_forms(self):
         before = self.queue.tasks(self.job)
         out = io.StringIO()

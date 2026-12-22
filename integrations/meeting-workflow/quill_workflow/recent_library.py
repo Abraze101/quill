@@ -19,6 +19,7 @@ def _duration(meta):
 
 def index_facts(item, sources, job, stages):
     """Extra internal join keys for Recent only. Never send these IDs as links."""
+    item["searchable"] = bool(item.get("cloud_only") or sources.has_saved_transcript(job))
     item["duration"] = _duration(sources.json(f"recordings/{job}/meta.json", 100_000))
     task = stages.get("route", {})
     settings = task.get("settings")
@@ -147,6 +148,7 @@ def row(entry, item, route, local):
                 duration=item.get("duration"), participants=item.get("participants", []),
                 status=entry["status"], needs=bool(needs), attention=bool(attention or (partial and needs)),
                 warning=TRANSCRIPTION_NOTICES.get(partial), active=active, local=local,
+                searchable=bool(item.get("searchable")),
                 cloud=bool(item.get("cloud_only")), account=account, folder=company,
                 filing=item.get("storage_status"), filed=bool(item.get("filed")),
                 processingCopy=bool(item.get("processing") and account == PRIMARY),
@@ -184,7 +186,12 @@ class Catalog:
             if not isinstance(job, str) or not _JOB.fullmatch(job):
                 continue
             item = self.items.get(job, {})
-            result.append(row(entry, item, options["routing"].get(job) or {}, selection(job) in self.local))
+            summary = row(entry, item, options["routing"].get(job) or {}, selection(job) in self.local)
+            # A finished, unindexed folder offers its existing controls only.
+            # Do not mask a live transcription, retry or removal warning.
+            if entry.get("folder_only"):
+                summary["folderOnly"] = True
+            result.append(summary)
         return sorted(result, key=lambda item: (item["recorded"] is None, -(item["recorded"] or 0), item["id"]))
 
     def detail(self, key, streams=None):
@@ -201,6 +208,11 @@ class Catalog:
         if value.get("cloud_error"):
             return {"unavailable": True}
         page = value["reading"]
+        if not value.get("cloud_only") and not self.items[job].get("filed"):
+            from .folder_suggestions import hint
+            tip = hint(self.state, job)
+            if tip:
+                page["folderSuggestion"] = {"name": tip["name"], "reason": tip["reason"]}
         page["tracks"] = tracks(self.state, job, self.root, value) if key in self.local else []
         if (self.items[job].get("filed") and value.get("cloud_only")
                 and not self.items[job].get("archive_copy") and not value.get("archive_copy")):

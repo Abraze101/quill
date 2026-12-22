@@ -200,6 +200,7 @@ def _refresh_paired(queue, reviews, config_path, record, revision):
     queue.db.commit()
     choices = target["route"]["companies"]
     record.pop("drive_refresh")
+    record.pop("folder_context", None)
     record.update(status="pending", companies=choices, company_map_sha256=_digest(choices),
                   review_required=True, auto_file_explicit_companies=False,
                   revision=uuid.uuid4().hex, updated_at=time.time())
@@ -256,6 +257,7 @@ def refresh_folder_choices(queue, config_path, job, revision, *, drive_revision=
         queue.db.commit()
         record.pop("refresh_target_sha256")
         record.pop("refresh_target_companies", None)
+        record.pop("folder_context", None)
         record.update(status="pending", companies=current, company_map_sha256=_digest(current),
                       revision=uuid.uuid4().hex, updated_at=time.time())
         reviews._save(record)

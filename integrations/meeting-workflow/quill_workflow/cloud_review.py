@@ -208,7 +208,8 @@ def read_part(state, path):
 
 
 class _Selected:
-    def __init__(self, state, job, ticket, config):
+    def __init__(self, state, job, ticket, config, check=None):
+        self.check = check
         self.state, self.job, self.ticket = Path(state).absolute(), job, ticket
         self.config_path = config_file(config)
         self.config = load_config(self.config_path)
@@ -232,6 +233,9 @@ class _Selected:
             return reviews.route(self.job, self.transcript, frozen["companies"])
 
     def guard(self):
+        # A stopped Library search can release its slot between Drive calls.
+        if self.check is not None:
+            self.check()
         require(self.ticket == archived(self.state, self.job) and self.config == load_config(self.config_path)
                 and binding(self.state, self.job)[0] == self.ticket["binding"])
 
@@ -259,7 +263,7 @@ class _Selected:
 
 
 @contextmanager
-def open_review(state, job, config=None):
+def open_review(state, job, config=None, *, check=None):
     """Nested consumers share one verified in-memory snapshot for this action."""
     current = selected(state, job)
     if current is not None:
@@ -267,7 +271,7 @@ def open_review(state, job, config=None):
         return
     try:
         item = archived(state, job)
-        current = _Selected(state, job, item, config) if item else None
+        current = _Selected(state, job, item, config, check) if item else None
     except Exception as error:
         raise Unavailable(describe(error, "Private review data")) from None
     token = _current.set(current)

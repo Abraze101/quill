@@ -171,7 +171,7 @@ class WindowTests(unittest.TestCase):
             self.assertIn(f'href="{self.review.review_path}" class="nav-link">Back to Library', markup)
             selected = send(self.review, self.review.review_path + "?meeting=" + self.key)[2].decode()
             self.assertIn(f'href="{center}" class="back">Meetings', selected)
-            for asset in ("", "library.js", "reader.js", "ui.js", "player.js", "library.css"):
+            for asset in ("", "library.js", "reader.js", "ui.js", "player.js", "search.js", "library.css"):
                 status, headers, body = send(server, server.prefix + asset)
                 self.assertEqual(status, 200)
                 self.assertNotIn("unsafe-inline", headers["Content-Security-Policy"])
@@ -224,6 +224,50 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(catalog.detail("b" * 24), {"pending": True})
             with self.assertRaises(KeyError):
                 catalog.detail("c" * 24)
+
+    def test_local_folder_controls_are_separate_from_meetings_and_pending_transcription(self):
+        catalog = Catalog(self.review, self.case.config)
+        options = self.review.action_summaries()
+        folder, live = ["local-" + letter * 24 for letter in ("a", "b")]
+        options["deletion"].extend(dict(job=k, available=True, title="Same title") for k in (folder, live))
+        options["cancellation"].append(dict(job=live, state="available", phase="transcription"))
+        with patch.object(self.review, "action_summaries", return_value=options):
+            entries = {m["id"]: m for m in catalog.entries()}
+            item = entries[selection(folder)]
+            self.assertTrue(item["folderOnly"])
+            self.assertFalse(item["local"] or item["active"] or item["needs"] or item["filed"])
+            self.assertNotIn(selection(folder), catalog.local)
+            self.assertNotIn("folderOnly", entries[self.key])
+            self.assertNotIn("folderOnly", entries[selection(live)])
+            self.assertEqual(catalog.detail(selection(live)), {"pending": True})
+            with self.assertRaises(KeyError):
+                catalog.detail(selection(folder))
+
+    def test_unverified_local_folder_opens_explanation_but_never_offers_deletion(self):
+        options = self.review.action_summaries()
+        job = "local-" + "f" * 24
+        item = dict(job=job, available=True, title="Local example")
+        options["deletion"].append(item)
+        checked = [dict(item, available=False, detail="Sensitive internal path")]
+        with self.window(), patch.object(self.review, "action_summaries", return_value=options), \
+                patch.object(self.review, "deletion_options", side_effect=lambda key: checked), \
+                patch.object(self.review, "on_delete") as remove:
+            path = self.review.review_path + "?meeting=" + selection(job) + "&tab=recording"
+            status, _, body = send(self.review, path)
+            self.assertEqual(status, 200)
+            self.assertIn(b"<h1>Local example</h1>", body)
+            self.assertIn(b"verify this folder for removal", body)
+            self.assertNotIn(b'aria-label="Meeting content"', body)
+            self.assertNotIn(b"Sensitive internal path", body)
+            self.assertNotIn(b'delete_prepare', body)
+            checked[0] = dict(item, revision="fresh")
+            active = send(self.review, path)[2]
+            self.assertIn(b'<h1>Local example</h1>', active)
+            self.assertIn(b'value="delete_prepare"', active)
+            self.assertNotIn(b'value="delete_confirm"', active)
+            checked.clear()
+            self.assertNotIn(b"<h1>Local example</h1>", send(self.review, path)[2])
+            remove.assert_not_called()
 
     def test_review_keeps_local_title_when_selected_notes_have_no_title(self):
         with self.window(), patch("quill_workflow.review_server.meeting_index",

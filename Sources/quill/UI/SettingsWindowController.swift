@@ -90,6 +90,7 @@ final class SettingsWindowController: NSWindowController {
     var onChooseDriveAccount: (() -> Void)?
     var onSetupNotes: (() -> Void)?
     var onReviewProcessing: (() -> Void)?
+    var onRestoreMenuBarIcon: (() -> Void)?
     var onRetryTranscriptions: (() -> Void)?
     var onWarningHistory: (() -> Void)?
     var onNotesChange: ((Bool) -> Void)?
@@ -562,7 +563,10 @@ final class SettingsWindowController: NSWindowController {
         add(separator(), to: root)
         let warnings = NSButton(title: "Recent warnings…", target: self, action: #selector(warningsClicked))
         warnings.setAccessibilityIdentifier("quill-recent-warnings")
-        add(row(label: "Diagnostics", control: warnings), to: root)
+        let restoreMenu = NSButton(title: "Restore menu bar icon", target: self, action: #selector(restoreMenuIcon))
+        restoreMenu.setAccessibilityIdentifier("quill-restore-menu-icon")
+        restoreMenu.toolTip = "Reconnect the feather menu without restarting Quill."
+        add(row(label: "Diagnostics", control: NSStackView(views: [warnings, restoreMenu])), to: root)
         updatesSection.orientation = .vertical
         updatesSection.alignment = .leading
         updatesSection.spacing = 6
@@ -673,6 +677,7 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func notesSetupClicked() { onSetupNotes?() }
     @objc private func processingClicked() { onReviewProcessing?() }
+    @objc private func restoreMenuIcon() { onRestoreMenuBarIcon?() }
     @objc private func retryTranscriptionsClicked() {
         guard state.transcriptionRetryEnabled, !state.transcriptionRetryInFlight else { return }
         onRetryTranscriptions?()

@@ -15,16 +15,55 @@ import time
 
 from . import library_collections as collections, library_drive as drive
 from .library_audio import serve_audio
+from .library_search import search
 from .library_stream import StreamReferences, serve_stream
 from .pipeline import load_config, WorkflowError
 from .recent_library import Catalog
 
 _ASSETS = {"": ("index.html", "text/html"), "library.css": ("library.css", "text/css"),
-           **{name: (name, "text/javascript") for name in ("library.js", "reader.js", "player.js", "stream.js", "ui.js")}}
+           **{name: (name, "text/javascript") for name in ("library.js", "reader.js", "player.js", "stream.js", "ui.js", "search.js")}}
 _DIRECTORY = Path(__file__).resolve().parents[1] / "library"
 _ROUTES = re.compile(r"api/([0-9a-f]{32})/(meeting/[0-9a-f]{24}|audio/[0-9a-f]{24}/(?:mic|system)"
                      r"|(?:play|stream)/[0-9a-f]{24}/(?:mic|system)/[0-9a-f]{32}"
-                     r"|folders/(?:primary|secondary)(?:/[0-9a-f]{32}){0,12}|collections)")
+                     r"|folders/(?:primary|secondary)(?:/[0-9a-f]{32}){0,12}|collections|search)")
+
+
+class _SearchBusy(Exception):
+    pass
+
+
+class _SearchSlots:
+    """Share the read budget fairly across windows, including after Stop."""
+
+    def __init__(self, limit):
+        self.available = limit
+        self.max_waiting = 2 * limit
+        self.waiting = []
+        self.changed = threading.Condition()
+
+    @contextmanager
+    def take(self, present):
+        token = object()
+        with self.changed:
+            if len(self.waiting) >= self.max_waiting:
+                raise _SearchBusy()
+            self.waiting.append(token)
+            self.changed.notify_all()
+            try:
+                while not self.available or self.waiting[0] is not token:
+                    self.changed.wait(timeout=0.2)
+                    present()
+                self.available -= 1
+            finally:
+                self.waiting.remove(token)
+                self.changed.notify_all()
+        try:
+            present()
+            yield
+        finally:
+            with self.changed:
+                self.available += 1
+                self.changed.notify_all()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -75,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         route = match[2].split("/") if match else ["index"]
         kind = route[0]
-        if post != (kind == "collections") or (self.command == "HEAD" and kind != "audio"):
+        if post != (kind in ("collections", "search")) or (self.command == "HEAD" and kind != "audio"):
             return self.reply(405, {})
         if kind != "audio" and self.headers.get_all("X-Quill-Library", []) != ["1"]:
             return self.reply(403, {})
@@ -89,7 +128,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise drive.Changed("Library configuration changed.")
 
         guard()
-        catalog = Catalog(review, config)
+        # Build a search snapshot only after the wait. A meeting can be
+        # filed, corrected or removed while another window holds a slot.
+        catalog = None if kind == "search" else Catalog(review, config)
         if kind == "index":
             data = collections.snapshot(catalog.state, catalog.local)
             result = dict(entries=catalog.entries(), accounts=drive.accounts(config),
@@ -131,7 +172,17 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 return self.reply(400, {})
             guard()
-            result = collections.change(catalog.state, body, catalog.local)
+            if kind == "search":
+                def present():
+                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                        raise BrokenPipeError()
+                    guard()
+
+                slots = self.server.drive_searches if body.get("cloud") is True else self.server.local_searches
+                with slots.take(present):
+                    result = search(Catalog(review, config), body, present)
+            else:
+                result = collections.change(catalog.state, body, catalog.local)
         guard()
         self.reply(200, result)
 
@@ -140,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
             self.dispatch()
         except (ConnectionError, TimeoutError):
             return
+        except _SearchBusy:
+            self.reply(429, {})
         except (collections.Conflict, drive.Changed):
             self.reply(409, {})
         except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
@@ -160,6 +213,10 @@ class LibraryServer(ThreadingHTTPServer):
         self.closing = threading.Event()
         self.limit = threading.BoundedSemaphore(12)
         self.downloads = threading.BoundedSemaphore(2)
+        # At most three active and six queued searches. Leave capacity for
+        # refresh, detail and playback even with several search tabs open.
+        self.local_searches = _SearchSlots(1)
+        self.drive_searches = _SearchSlots(2)
         self.streams = StreamReferences()
         self.playback_until = 0
         super().__init__(("127.0.0.1", 0), Handler)

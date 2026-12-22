@@ -229,6 +229,28 @@ class PipelineRoutingTests(unittest.TestCase):
         self.assertTrue(status["retryable"])
         self.assertEqual(self.queue.retry_failed(job, status["revision"], self.config), ["notes"])
 
+    def test_purpose_advice_is_read_only_and_only_an_explicit_choice_releases_filing_once(self):
+        from quill_workflow.folder_suggestions import hint
+        self.companies.append(dict(id="sales", name="Acme / Sales", drive_folder_id="team_sales_001",
+                                   drive_folder_path=[dict(name="Acme", drive_folder_id="company_folder_123"),
+                                                      dict(name="Sales", drive_folder_id="team_sales_001")],
+                                   drive_reader_emails=["viewer@example.com"]))
+        self.transcript["segments"][0]["text"] = "Acme discovery call with a new prospect."
+        atomic_json(self.session / "transcript.json", self.transcript)
+        job = self.enqueue()
+        self.queue.run_ready(self.runner)
+        saved = self.reviews.get(job)
+        self.assertEqual(hint(self.queue.state, job)["id"], "sales")
+        self.assertEqual(self.queue.run_ready(self.runner), 0)
+        self.assertEqual(self.calls, ["notes", "route"])
+        self.assertEqual(self.reviews.get(job), saved)
+        self.approve(job)
+        self.queue.run_ready(self.runner)
+        self.assertEqual(self.queue.run_ready(self.runner), 0)
+        self.assertEqual(self.calls, ["notes", "route", "archive", "publish"])
+        self.assertEqual(self.reviews.get(job)["approved_route"]["company_id"], "acme")
+        self.assertIsNone(hint(self.queue.state, job))
+
     def test_review_holds_external_work_without_worker_spin_or_reclassification(self):
         job = self.enqueue()
         self.assertEqual(self.queue.run_ready(self.runner), 2)

@@ -15,6 +15,7 @@ import uuid
 
 from .recipient_suggestions import MAX_RECIPIENTS, _email
 from .capture_quality import unavailable_track
+from . import folder_suggestions
 
 
 class RoutingError(ValueError):
@@ -457,32 +458,37 @@ class RoutingReviews:
                         (record["job"], _json(record)))
         return record
 
-    def _bind_decision(self, record, transcript_hash, company_hash):
+    def _bind_decision(self, record, transcript_hash, company_hash, context=None):
         if (record["status"] not in ("approved", "skipped") or record["decision_source"] != "user"
                 or record["company_map_sha256"] != company_hash):
             raise StaleReviewError("The early folder choice no longer matches this recording's folder options")
         record.update(transcript_sha256=transcript_hash, updated_at=time.time())
+        if context and record["status"] == "approved":
+            record["folder_context"] = context
         return self._save(record)
 
-    def bind_early_decision(self, job, transcript, companies):
+    def bind_early_decision(self, job, transcript, companies, *, drive_plan=None):
         """Bind a human decision made before transcription once, to the verified input."""
-        if unavailable_track(decode_transcript(transcript)):
+        decoded = decode_transcript(transcript)
+        if unavailable_track(decoded):
             # Do not ask a classifier to choose from a one-sided transcript.
             return self.propose(job, transcript, companies, None, allow_manual_fallback=True)
         record = self.get(job)
         if not record or record["transcript_sha256"] is not None:
             return record
         transcript_hash, _ = transcript_identity(transcript)
-        company_hash = _digest(validate_companies(companies))
+        companies = validate_companies(companies)
+        company_hash = _digest(companies)
+        context = folder_suggestions.context(decoded, companies, drive_plan)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             record = self.get(job)
             if record and record["transcript_sha256"] is None:
-                return self._bind_decision(record, transcript_hash, company_hash)
+                return self._bind_decision(record, transcript_hash, company_hash, context)
             return record
 
     def propose(self, job, transcript, companies, suggestion, review_required=True,
-                auto_file_explicit_companies=False, *, allow_manual_fallback=False):
+                auto_file_explicit_companies=False, *, allow_manual_fallback=False, drive_plan=None):
         job = _job(job)
         transcript_hash, count = transcript_identity(transcript)
         companies = validate_companies(companies)
@@ -500,6 +506,10 @@ class RoutingReviews:
             suggestion = None
         if type(review_required) is not bool or type(auto_file_explicit_companies) is not bool:
             raise RoutingError("Review policy must be a boolean")
+        context = (folder_suggestions.context(decoded, companies, drive_plan)
+                   if not missing and suggestion and not suggestion["ambiguous"] and suggestion["evidence"]
+                   and suggestion["confidence"] != "low" and any(c["id"] == suggestion["company_id"] for c in companies)
+                   else None)
         self.db.execute("BEGIN IMMEDIATE")
         try:
             previous = self.get(job)
@@ -529,7 +539,7 @@ class RoutingReviews:
                 return record
             if previous and previous["transcript_sha256"] is None:
                 # A user can choose a folder while the model is generating a suggestion.
-                record = self._bind_decision(previous, transcript_hash, company_hash)
+                record = self._bind_decision(previous, transcript_hash, company_hash, context)
                 self.db.commit()
                 return record
             same_provenance = previous and (previous["transcript_sha256"], previous["company_map_sha256"]) == (
@@ -562,6 +572,8 @@ class RoutingReviews:
                       "created_at": previous["created_at"] if previous else now, "updated_at": now}
             if suggestion_issue:
                 record["suggestion_issue"] = suggestion_issue
+            if context and not automatic:
+                record["folder_context"] = context
             self._save(record)
             self.db.commit()
             return record

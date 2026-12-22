@@ -64,6 +64,24 @@ test("track offsets, silence before playback and position after a refresh", t =>
   assert.equal(times.at(-1)[0], null);
 });
 
+test("opening a transcript match positions only its own track and waits for Play", t => {
+  const {player, audio, times, dom} = fixture(t);
+  const get = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected media read"); });
+  for (const input of [local, drive, streaming]) {
+    player.reset();
+    player.setup(path, input, null, {source:"system", start:10798});
+    assert.deepEqual(times.at(-1), ["system", 10798]);
+    assert.equal(dom.track.value, "system");
+    assert.equal(audio.paused, true);
+    assert.equal(audio.src, undefined);
+    assert.equal(get.mock.callCount(), 0);
+  }
+  player.reset();
+  player.setup(path, {...local, tracks:local.tracks.slice(0,1)}, null, {source:"system", start:10798});
+  assert.equal(times.at(-1)[0], null);
+  assert.match(dom["audio-message"].textContent, /no matching audio track/);
+});
+
 test("missing channels cannot play the other side or continue a previous track", t => {
   const {player, audio, dom} = fixture(t);
   player.setup(path, {...local, tracks:local.tracks.slice(0,1)});

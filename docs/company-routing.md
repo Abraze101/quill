@@ -16,6 +16,32 @@ hover over or expand a parent folder to see its children, select the destination
 and click **Use this folder**. Saving a choice stops an unfinished suggestion.
 Quill checks the transcript and folder list before using that choice.
 
+### Suggested subfolders
+
+When the routing model identifies a company but leaves the subfolder open,
+Quill can suggest one of its direct children. It looks for specific evidence
+of sales discovery, client delivery, internal work, mentoring or a community
+activity. For example, coaching your own team on its sales process belongs
+under internal work. A session your team leads for mentees serves a different
+purpose. The additional local rules currently recognize English phrases.
+
+For new complete reviews, Quill can keep the purpose category, a matching
+parent key if available and a Drive configuration fingerprint in the
+existing private review. It never needs to reopen an older transcript to
+learn a folder preference. Two consistent manual choices on distinct inputs
+can suggest a custom subfolder. Conflicting choices, uncertain ownership,
+partial recordings or a change to the folder map prevent that inference.
+The comparison uses up to 60 recent manual approvals for the purpose and
+configuration. Skipped, stopped and automatic decisions do not count.
+
+The picker shows the suggestion and its reason. Choose a folder yourself
+and click **Use this folder**. A suggestion cannot select a radio button,
+approve a destination, change a viewer list or override an earlier choice.
+The automatic filing policies below still use only the original routing
+decision. Existing reviews without a purpose label remain unchanged.
+
+### Partial recordings and uploads
+
 If a track failed, the review names the missing side and shows any earlier
 folder choice as a reminder. Read the available transcript, select a folder
 and choose **File with partial transcript** to continue. This applies even

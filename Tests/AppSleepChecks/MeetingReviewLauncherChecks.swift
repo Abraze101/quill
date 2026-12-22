@@ -103,11 +103,27 @@ func meetingReviewLauncherChecks() async throws {
     try await wait("A failed review start blocked the next request") { opened.count == 4 }
     precondition(started().count == 4 && errors.count == 1)
 
+    // Settings goes straight to processing. The same helper still opens
+    // Recent from the feather, and a pending launch starts only one child.
+    let baseURL = opened[3]
+    launcher.open(command, destination: .processing)
+    launcher.open(command)
+    precondition(opened.count == 6 && opened[4].absoluteString == baseURL.absoluteString + "?view=all")
+    precondition(opened[5] == baseURL && started().count == 4)
+    launcher.close()
+    try files.removeItem(at: directory.appendingPathComponent("ready"))
+    launcher.open(command)
+    launcher.open(command, destination: .processing)
+    try await wait("Missing shared review launch") { started().count == 5 }
+    try write("ready")
+    try await wait("Processing Center never opened") { opened.count == 7 }
+    precondition(opened[6].query == "view=all" && started().count == 5 && errors.count == 1)
+
     // "review" can also be a value passed to another configured command.
     let otherArguments = ["--state", "review", "status"]
     launcher.open(["/usr/bin/python3", script.path] + otherArguments)
     let savedArguments = directory.appendingPathComponent("custom-arguments")
     try await wait("The custom command did not run") { files.fileExists(atPath: savedArguments.path) }
     let receivedArguments = try JSONDecoder().decode([String].self, from: Data(contentsOf: savedArguments))
-    precondition(receivedArguments == otherArguments && opened.count == 4)
+    precondition(receivedArguments == otherArguments && opened.count == 7)
 }

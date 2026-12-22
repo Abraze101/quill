@@ -46,6 +46,14 @@ both company ownership and that meeting purpose. A generic company mention does
 not establish a sales or internal meeting. If the company is clear but the subtype
 is not, prefer its supplied parent-company destination. Never invent subfolders.
 
+Follow the supplied folder descriptions. Distinguish selling to a prospect from
+delivering work for a client who has already signed. Reviewing our own ads, sales
+calls or team process is internal work, including when an outside coach advises
+us. Distinguish that from our team providing mentorship to others and from work
+for the wider community. A passing example, a participant's name or a mention of
+pricing does not establish the purpose. If two subfolders are equally plausible,
+leave the choice at the parent. Cite evidence for the purpose as well as the owner.
+
 If and only if the supplied list contains ID general, you may suggest it for a
 substantive personal, learning, networking, or general planning meeting whose
 purpose does not belong to one specific supplied company, including a discussion

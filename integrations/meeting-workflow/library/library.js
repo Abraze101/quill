@@ -1,14 +1,18 @@
 import {$, button, date, el, icon, link, notify, request, timestamp} from "./ui.js";
 import {Reader} from "./reader.js";
+import {TranscriptSearch} from "./search.js";
 
 document.querySelectorAll("[data-icon]").forEach(node => node.append(icon(node.dataset.icon)));
 const small = matchMedia("(max-width: 700px)");
 const drawer = matchMedia("(max-width: 960px)");
-const views = {recent: "Recent", needs: "Needs a folder", attention: "Needs attention", mac: "On This Mac"};
+const views = {recent: "Recent", transcripts: "Search transcripts", needs: "Needs a folder",
+  attention: "Needs attention", mac: "On This Mac"};
 const state = {
   filter: "recent", index: null, remote: null, collection: null, selection: null, refreshing: null,
 };
 const reader = new Reader(closeReader, changed);
+const transcripts = new TranscriptSearch(reader, changed);
+const searching = () => state.filter === "transcripts";
 const accounts = () => state.index?.accounts || [];
 const account = key => accounts().find(x => x.key === key);
 const current = () => account(state.filter);
@@ -80,7 +84,7 @@ function nav() {
   const entries = state.index.entries;
   const n = $("nav");
   n.replaceChildren();
-  for (const [key, glyph] of [["recent", "recent"], ["needs", "add"], ["attention", "issue"]]) {
+  for (const [key, glyph] of [["recent", "recent"], ["transcripts", "search"], ["needs", "add"], ["attention", "issue"]]) {
     n.append(navRow(views[key], glyph, state.filter === key, () => choose(key),
       {count: key === "recent" ? 0 : entries.filter(m => m[key]).length}));
   }
@@ -101,6 +105,7 @@ function nav() {
 }
 
 function resetView(view) {
+  transcripts.configure(null);
   state.remote?.abort.abort();
   state.remote = null;
   state.filter = view;
@@ -116,7 +121,7 @@ function choose(view, collection = null) {
   resetView(view);
   state.collection = collection;
   render();
-  $("list-title").focus({preventScroll: true});
+  $(searching() ? "search" : "list-title").focus({preventScroll: true});
 }
 
 async function browse(key, path) {
@@ -142,7 +147,8 @@ function visibleEntries() {
   const q = $("search").value.trim().toLowerCase();
   let items = state.index.entries;
   if (local()) {
-    items = items.filter(m => m.local && (!state.collection || collections().assignments[m.id] === state.collection));
+    items = items.filter(m => m.folderOnly ? !state.collection && !state.selection :
+      m.local && (!state.collection || collections().assignments[m.id] === state.collection));
   } else if (current()) {
     if (!levels().length) return [];
     if (inside()) {
@@ -217,6 +223,12 @@ function focusRow(id) {
 function closeReader() {
   const id = reader.entry?.id;
   reader.clear();
+  if (searching()) {
+    const hit = $("rows").querySelector("[aria-current]");
+    (hit || $("search")).focus({preventScroll: true});
+    hit?.removeAttribute("aria-current");
+    return;
+  }
   drawList();
   focusRow(id);
 }
@@ -243,6 +255,20 @@ function locationInfo() {
   info.hidden = !info.childNodes.length;
 }
 
+function localFolders(items, open) {
+  const block = el("details", "local-folders", el("summary", "", "Local folders (" + items.length + ")"),
+    el("p", "", "These folders have no transcript or verified audio in the Library. Open a folder’s controls in Processing Center."));
+  block.open = open;
+  for (const item of items) {
+    const control = link(state.index.review + "?meeting=" + item.id + "&tab=recording",
+      el("span", "row-title", item.title), "drive-entry");
+    control.prepend(icon("folder"));
+    control.setAttribute("aria-label", "Recording controls for " + item.title);
+    block.append(control);
+  }
+  return block;
+}
+
 function drawList() {
   $("list-title").textContent = name();
   $("new").hidden = $("select").hidden = !local() || !!collections().unavailable;
@@ -250,6 +276,8 @@ function drawList() {
   locationInfo();
   const menu = $("selection");
   menu.hidden = !state.selection;
+  transcripts.configure(searching() ? state.index : null);
+  if (searching()) return;
   if (state.selection) {
     const assign = button("control", () => edit("assign"), "Assign…");
     assign.disabled = !state.selection.size;
@@ -283,12 +311,24 @@ function drawList() {
       }
     }
   }
-  rows.replaceChildren(...extra, ...entries.map(createRow));
+  const folders = entries.filter(m => m.folderOnly);
+  const expanded = !!q || !!rows.querySelector(".local-folders[open]");
+  rows.replaceChildren(...extra, ...entries.filter(m => !m.folderOnly).map(createRow));
+  if (folders.length) rows.append(localFolders(folders, expanded || !rows.childElementCount));
   if (!rows.childNodes.length) {
     const empty = {needs: "Every available meeting has a folder choice.", attention: "No meetings need attention.",
       recent: "Recordings will appear here after capture.", mac: state.collection
         ? "Select recordings in On This Mac to add them here." : "No recordings are available on this Mac."};
     rows.append(el("p", "hint", q ? "No matching meetings." : empty[state.filter] || "No accessible recordings in this folder."));
+  }
+  if (q && state.filter === "recent" && !entries.length) {
+    rows.append(button("drive-entry", () => {
+      const words = $("search").value;
+      choose("transcripts");
+      $("search").value = words;
+      transcripts.reset();
+      transcripts.submit();
+    }, icon("search"), "Search all transcripts"));
   }
 }
 
@@ -381,19 +421,26 @@ $("select").onclick = () => {
   $("rows").querySelector(".meeting")?.focus();
 };
 $("search").oninput = () => {
+  if (searching()) return transcripts.reset();
   drawList();
   $("rows").scrollTop = 0;
 };
 $("search").onkeydown = event => {
+  if (event.isComposing) return;
+  if (searching() && event.key === "Enter") {
+    event.preventDefault();
+    transcripts.submit();
+    return;
+  }
   if (["ArrowDown", "Enter"].includes(event.key)) {
     event.preventDefault();
-    $("rows").querySelector("button, a")?.focus();
+    $("rows").querySelector("button, a, summary")?.focus();
   }
 };
 
 $("rows").onkeydown = event => {
   if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
-  const rows = [...$("rows").querySelectorAll("button, a")];
+  const rows = [...$("rows").querySelectorAll("button, a, summary")].filter(b => b.getClientRects().length);
   const i = rows.indexOf(event.target);
   if (i < 0) return;
   event.preventDefault();
@@ -406,6 +453,14 @@ document.addEventListener("keydown", event => {
   if ($("dialog").open) return;
   if ($("locations").classList.contains("open")) {
     if (event.key === "Escape") openMenu(false);
+    return;
+  }
+  if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "f" && state.index && !state.refreshing) {
+    event.preventDefault();
+    if (!searching()) choose("transcripts");
+    if (small.matches && reader.entry) closeReader();
+    $("search").focus();
+    $("search").select();
     return;
   }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && reader.data?.turns.length) {
@@ -441,6 +496,8 @@ async function refresh() {
   const key = current()?.key;
   const path = state.remote?.path || [];
   const query = $("search").value;
+  const scope = $("scope").value;
+  transcripts.configure(null);
   state.remote?.abort.abort();
   state.remote = null;
   state.selection = null;
@@ -473,6 +530,13 @@ async function refresh() {
     }
     if (state.collection && !folder(state.collection)) state.collection = null;
     render();
+    if (searching()) {
+      if (scope && Array.from($("scope").options).some(opt => opt.value === scope)) {
+        $("scope").value = scope;
+        transcripts.reset();
+      }
+      return;
+    }
     const prior = visibleEntries().find(m => m.id === previous);
     if (prior && before?.revision === result.revision) {
       reader.open(prior, result, null, resume);
@@ -515,6 +579,9 @@ window.addEventListener("pageshow", event => { if (event.persisted) refresh(); }
 window.addEventListener("pagehide", () => {
   state.refreshing?.abort();
   state.remote?.abort.abort();
+  transcripts.configure(null);
+  $("rows").replaceChildren();
+  $("search").value = "";
   reader.clear();
 });
 refresh();

@@ -34,8 +34,13 @@
           <button class="icon" id="new" title="New local collection" aria-label="New local collection" data-icon="add" hidden></button>
         </div>
         <label class="search"><span data-icon="search"></span>
-          <input id="search" type="search" placeholder="Find a meeting" aria-label="Filter by title, participant, date or folder" autocomplete="off" maxlength="160">
+          <input id="search" type="search" placeholder="Find a meeting" aria-label="Filter by title, participant, date or folder" autocomplete="off" spellcheck="false" maxlength="160">
         </label>
+        <div id="transcript-tools" hidden>
+          <div class="line"><select id="scope" aria-label="Where to search"></select>
+            <button id="submit-search" class="control primary" disabled>Search</button></div>
+          <p id="coverage" role="status" aria-live="polite"></p>
+        </div>
         <div id="location-info" hidden></div>
         <div id="selection" hidden></div>
       </div>
@@ -45,7 +50,7 @@
       <header id="heading" hidden></header>
       <div id="tabs" role="tablist" aria-label="Meeting details" hidden></div>
       <div id="find" hidden>
-        <label class="search"><span data-icon="search"></span><input id="query" type="search" placeholder="Find in transcript" aria-label="Find in transcript" maxlength="160" autocomplete="off"></label>
+        <label class="search"><span data-icon="search"></span><input id="query" type="search" placeholder="Find in transcript" aria-label="Find in transcript" maxlength="160" autocomplete="off" spellcheck="false"></label>
         <span id="matches" role="status"></span>
         <button id="previous" class="icon" aria-label="Previous match" data-icon="up"></button>
         <button id="next" class="icon" aria-label="Next match" data-icon="down"></button>

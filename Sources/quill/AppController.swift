@@ -117,7 +117,8 @@ final class AppController {
         settings.onShowInDockChange = { [weak self] enabled in
             self?.savePreference { try Config.setShowInDock(enabled) }
         }
-        settings.onReviewProcessing = { [weak self] in self?.reviewMeetings() }
+        settings.onReviewProcessing = { [weak self] in self?.reviewMeetings(.processing) }
+        settings.onRestoreMenuBarIcon = { [weak self] in self?.menuBar.restoreMenuBarIcon() }
         settings.onRetryTranscriptions = { [weak self] in self?.retryTranscriptions() }
         settings.onWarningHistory = { [weak self] in self?.showWarningHistory() }
         settings.onToggleRecording = { [weak self] in self?.toggle() }
@@ -351,6 +352,7 @@ final class AppController {
     }
 
     private func reconcileSystemWake() {
+        menuBar.scheduleMenuReconnect()
         // Never restart capture here. Pending native cleanup owns its session;
         // finished or interrupted captures remain visible in local review.
         reloadLocalReviews()
@@ -882,6 +884,7 @@ final class AppController {
 
     private func tick() {
         if !shuttingDown {
+            if sleepController?.isSleeping != true { menuBar.checkMenuConnection() }
             let now = RecordingSafetyClock.now
             if completionWorker?.isRunning == true { completionRecovery.healthy(now: now) }
             else if completionRecovery.shouldRestart(now: now) { resumeCompletionWorker() }
@@ -1621,13 +1624,13 @@ final class AppController {
                    body: (completionStatus?.attentionDetail ?? "") + " Open Review processing in Quill.")
     }
 
-    private func reviewMeetings() {
+    private func reviewMeetings(_ destination: MeetingReviewLauncher.Destination = .library) {
         guard let command = Config.meetingReviewCommand() else { return }
         if completionRecovery.exhausted {
             completionRecovery = CompletionWorkerRecovery()
             resumeCompletionWorker()
         }
-        reviewLauncher.open(command)
+        reviewLauncher.open(command, destination: destination)
     }
 
     var canRetryTranscriptions: Bool {

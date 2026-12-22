@@ -13,6 +13,9 @@ TRANSCRIPTION_NOTICES = {
 }
 _SOURCES = ("mic", "system")
 BRIEF_SYSTEM_GAP_MS = 50
+TOTAL_SYSTEM_GAP_MS = 250
+# SystemAudioSink keeps at most 48 entries and counts every interruption.
+_MAX_SYSTEM_EVENTS = 48
 
 
 def _seconds(value):
@@ -21,13 +24,16 @@ def _seconds(value):
 
 def _consistent_track(track, *, system):
     """Check the recorder's counters against the timeline, including inserted silence."""
-    if not isinstance(track, dict) or track.get("errors") != []:
+    if not isinstance(track, dict) or track.get("errors") != [] or "error" in track:
         return False
     if any(type(track.get(k)) is not int or not 0 <= track[k] < 2 ** 53
            for k in ("sample_rate", "captured_frames", "silence_frames")):
         return False
     # The system sink reports separate totals because it bounds the event lists.
-    for key, expected in (("error_count", 0), ("interruption_count", int(system))):
+    events = track.get("interruptions")
+    if not isinstance(events, list) or len(events) > _MAX_SYSTEM_EVENTS:
+        return False
+    for key, expected in (("error_count", 0), ("interruption_count", len(events))):
         if (system or key in track) and (type(track.get(key)) is not int or track[key] != expected):
             return False
     return (track["sample_rate"] > 0 and track["captured_frames"] > 0
@@ -37,7 +43,7 @@ def _consistent_track(track, *, system):
 
 
 def brief_system_gap(transcript, metadata):
-    """Exempt a single short, padded system gap from the cleanup hold only."""
+    """Allow verification after small padded gaps. Preserve the transcript warning."""
     if (validated_quality(transcript) is None or unavailable_track(transcript) is not None
             or transcript["capture_quality"]["affected_sources"] != ["system"]
             or not isinstance(metadata, dict)):
@@ -47,19 +53,31 @@ def brief_system_gap(transcript, metadata):
         return False
     if (mic.get("coverage_complete") is not True or mic["silence_frames"] or mic.get("interruptions") != []
             or system.get("received_audio") is not True or system.get("coverage_complete") is not False
-            or not isinstance(system.get("interruptions"), list) or len(system["interruptions"]) != 1):
+            or not system["interruptions"]):
         return False
-    gap = system["interruptions"][0]
-    if (not isinstance(gap, dict) or gap.get("reason") != "capture_gap"
-            or gap.get("silence_inserted") is not True):
-        return False
-    start, end = gap.get("start_seconds"), gap.get("end_seconds")
     rate, frames = system["sample_rate"], system["silence_frames"]
+    if not 0 < frames * 1000 <= rate * TOTAL_SYSTEM_GAP_MS:
+        return False
     offset = system["capture_start_offset_seconds"] - mic["capture_start_offset_seconds"]
-    return (_seconds(start) and _seconds(end) and start < end <= system["duration_seconds"]
-            and 0 <= offset + start and offset + end <= mic["duration_seconds"]
-            and 0 < frames * 1000 <= rate * BRIEF_SYSTEM_GAP_MS
-            and math.isclose((end - start) * rate, frames, rel_tol=0, abs_tol=0.001))
+    total = 0
+    previous_end = -1
+    for gap in system["interruptions"]:
+        if (not isinstance(gap, dict) or gap.get("reason") != "capture_gap"
+                or gap.get("silence_inserted") is not True):
+            return False
+        start, end = gap.get("start_seconds"), gap.get("end_seconds")
+        if not (_seconds(start) and _seconds(end) and start < end <= system["duration_seconds"]
+                and 0 <= offset + start and offset + end <= mic["duration_seconds"]):
+            return False
+        # Use the recorder's frame boundaries. Adjacent entries could split a
+        # single long dropout into apparently acceptable pieces.
+        first, last = round(start * rate), round(end * rate)
+        if (abs(first - start * rate) > 0.001 or abs(last - end * rate) > 0.001
+                or first <= previous_end or not 0 < (last - first) * 1000 <= rate * BRIEF_SYSTEM_GAP_MS):
+            return False
+        total += last - first
+        previous_end = last
+    return total == frames
 
 
 def validated_quality(transcript):
