@@ -45,6 +45,7 @@ MESSAGES = {
     "protocol": "Google returned incomplete details. Verify the existing file in Drive before trying again.",
     "proof": "The filing record is incomplete or changed. Check the original meeting and the saved Drive copy.",
     "local": "The local files changed or are in use. Close active edits and check the recording folder.",
+    "capture": "The transcript is missing a recording warning. Keep the original and review both tracks.",
     "partial": "The recording may be incomplete. Review both audio tracks before clearing local files.",
     "transcription": "Quill could not transcribe one audio track. Keep the original recording for recovery.",
     "unknown": "Google did not confirm this step. Check the connection and the existing Drive folder before trying again.",

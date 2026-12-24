@@ -4,6 +4,7 @@ Device errors and caller-supplied warning prose never become export content.
 An absent field is the legacy contract, not proof of a complete recording.
 """
 
+from fractions import Fraction
 import math
 
 NOTICE = "Some audio was interrupted or could not be captured. The transcript and notes may be incomplete."
@@ -14,6 +15,14 @@ TRANSCRIPTION_NOTICES = {
 _SOURCES = ("mic", "system")
 BRIEF_SYSTEM_GAP_MS = 50
 TOTAL_SYSTEM_GAP_MS = 250
+# These thresholds only control attention after filing. They never allow deletion.
+NOTICE_GAP_SECONDS = 5
+NOTICE_TOTAL_SECONDS = 10
+NOTICE_SHARE = Fraction(1, 20)
+_GAP_REASONS = {
+    "mic": ("capture_gap", "audio_device_changed", "microphone_buffers_stopped"),
+    "system": ("capture_gap", "audio_device_changed", "system_audio_buffers_stopped"),
+}
 # SystemAudioSink keeps at most 48 entries and counts every interruption.
 _MAX_SYSTEM_EVENTS = 48
 
@@ -42,6 +51,20 @@ def _consistent_track(track, *, system):
                              track["captured_frames"] + track["silence_frames"], rel_tol=0, abs_tol=0.5))
 
 
+def _padded_frames(track, gap):
+    """Return exact boundaries only for a measured gap padded by the recorder."""
+    if not isinstance(gap, dict) or gap.get("silence_inserted") is not True:
+        return None
+    start, end = gap.get("start_seconds"), gap.get("end_seconds")
+    if not (_seconds(start) and _seconds(end) and start < end <= track["duration_seconds"]):
+        return None
+    rate = track["sample_rate"]
+    first, last = round(start * rate), round(end * rate)
+    if abs(first - start * rate) > 0.001 or abs(last - end * rate) > 0.001 or last <= first:
+        return None
+    return first, last
+
+
 def brief_system_gap(transcript, metadata):
     """Allow verification after small padded gaps. Preserve the transcript warning."""
     if (validated_quality(transcript) is None or unavailable_track(transcript) is not None
@@ -62,22 +85,70 @@ def brief_system_gap(transcript, metadata):
     total = 0
     previous_end = -1
     for gap in system["interruptions"]:
-        if (not isinstance(gap, dict) or gap.get("reason") != "capture_gap"
-                or gap.get("silence_inserted") is not True):
-            return False
-        start, end = gap.get("start_seconds"), gap.get("end_seconds")
-        if not (_seconds(start) and _seconds(end) and start < end <= system["duration_seconds"]
-                and 0 <= offset + start and offset + end <= mic["duration_seconds"]):
+        bounds = _padded_frames(system, gap)
+        if (not bounds or gap.get("reason") != "capture_gap" or offset + gap["start_seconds"] < 0
+                or offset + gap["end_seconds"] > mic["duration_seconds"]):
             return False
         # Use the recorder's frame boundaries. Adjacent entries could split a
         # single long dropout into apparently acceptable pieces.
-        first, last = round(start * rate), round(end * rate)
-        if (abs(first - start * rate) > 0.001 or abs(last - end * rate) > 0.001
-                or first <= previous_end or not 0 < (last - first) * 1000 <= rate * BRIEF_SYSTEM_GAP_MS):
+        first, last = bounds
+        if first <= previous_end or (last - first) * 1000 > rate * BRIEF_SYSTEM_GAP_MS:
             return False
         total += last - first
         previous_end = last
     return total == frames
+
+
+def _measured_gaps(track, source):
+    """Account for every padded frame, including a paired system restart marker."""
+    rate = track["sample_rate"]
+    total, previous_end = 0, -1
+    events = iter(track["interruptions"])
+    for gap in events:
+        if not isinstance(gap, dict) or gap.get("reason") not in _GAP_REASONS[source]:
+            return False
+        # SystemAudioSink records the recovery attempt before the measured interval.
+        # An open-ended marker alone cannot tell us how long audio was missing.
+        if source == "system" and gap.get("silence_inserted") is False:
+            marker, gap = gap, next(events, None)
+            if (not isinstance(gap, dict) or marker["reason"] == "capture_gap" or "end_seconds" in marker
+                    or type(marker.get("attempt")) is not int or not 1 <= marker["attempt"] <= 3
+                    or not _seconds(marker.get("start_seconds")) or marker["start_seconds"] != gap.get("start_seconds")
+                    or marker["reason"] != gap.get("reason")):
+                return False
+        bounds = _padded_frames(track, gap)
+        if not bounds:
+            return False
+        first, last = bounds
+        if first <= previous_end or last - first > rate * NOTICE_GAP_SECONDS:
+            return False
+        total += last - first
+        previous_end = last
+    return total == track["silence_frames"]
+
+
+def warning_only_gap(transcript, metadata):
+    """A small known loss may keep a filed meeting local without a processing alert."""
+    quality = validated_quality(transcript)
+    if not quality or unavailable_track(transcript) or not isinstance(metadata, dict):
+        return False
+    affected = transcript["capture_quality"]["affected_sources"]
+    if len(affected) != len(quality["affected_sources"]):
+        return False
+    budget = NOTICE_TOTAL_SECONDS
+    lost = 0
+    for source in _SOURCES:
+        track = metadata.get(source + "_capture")
+        if (not _consistent_track(track, system=source == "system")
+                or track.get("received_audio", source == "mic") is not True
+                or track.get("coverage_complete") is not (source not in affected)
+                or bool(track["interruptions"]) != (source in affected)
+                or not _measured_gaps(track, source)):
+            return False
+        rate, frames = track["sample_rate"], track["silence_frames"]
+        lost += Fraction(frames, rate)
+        budget = min(budget, NOTICE_SHARE * Fraction(track["captured_frames"] + frames, rate))
+    return 0 < lost <= budget
 
 
 def validated_quality(transcript):
@@ -95,6 +166,24 @@ def validated_quality(transcript):
             or any(not isinstance(source, str) or source not in _SOURCES for source in sources)):
         raise ValueError("Capture quality needs one or two microphone or system sources")
     return {"status": "incomplete", "affected_sources": [source for source in _SOURCES if source in sources]}
+
+
+def unreported_interruptions(transcript, metadata):
+    """Do not let a missing warning turn a recorder-reported gap into a clean capture."""
+    stated = (validated_quality(transcript) or {}).get("affected_sources", [])
+    if not isinstance(metadata, dict):
+        raise ValueError("Invalid capture metadata")
+    for source in _SOURCES:
+        key = source + "_capture"
+        if key not in metadata or source in stated:
+            continue
+        track = metadata[key]
+        if (not isinstance(track, dict) or track.get("coverage_complete", True) is not True
+                or track.get("received_audio", True) is not True or "error" in track
+                or any(track.get(name) for name in ("errors", "error_count", "interruptions",
+                                                     "interruption_count", "silence_frames"))):
+            return True
+    return False
 
 
 def unavailable_track(transcript):

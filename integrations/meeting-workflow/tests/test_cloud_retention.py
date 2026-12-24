@@ -704,6 +704,26 @@ class CloudTests(unittest.TestCase):
         atomic_json(meta, data)
         return data
 
+    def test_missing_warning_for_recorded_gap_cannot_be_treated_as_clean(self):
+        self.small_gap()
+        del self.transcript["capture_quality"]
+        atomic_json(self.session / "transcript.json", self.transcript)
+        self.prepare()
+        ticket = self.finish()
+        self.assertEqual(ticket["issue"], "capture")
+        status, message, revision = retention.status(self.state, self.job)
+        self.assertEqual(status, "needs_attention")
+        self.assertIn("missing a recording warning", message)
+        self.assertIsNone(revision)
+        with self.assertRaises(UploadNeedsReview):
+            retention.retry(self.state, self.job, retention._revision(ticket), self.config)
+        with self.assertRaises(UploadNeedsReview):
+            retention.verify_audio_cleanup(self.state, self.path, self.job)
+        self.assertTrue(self.session.is_dir())
+        self.assertFalse(self.disk or list(self.trash_can.iterdir()))
+        self.assertIsNone(retention.next_job(self.queue, self.config))
+        self.assertEqual(self.receipts, {f.name: f.read_bytes() for f in self.result.glob("*-receipt.json")})
+
     def test_brief_gap_does_not_allow_cleanup_after_a_track_failed(self):
         from quill_workflow.capture_quality import brief_system_gap
         self.transcript["transcription_failed_sources"] = ["system"]
@@ -766,12 +786,131 @@ class CloudTests(unittest.TestCase):
         self.assertEqual(len(self.work.native_writes), 2)
         self.assertEqual(self.reservations, ["secondary"])
 
-    def test_larger_single_gap_still_holds(self):
-        self.small_gap(2401)
+    def mic_gap(self, frames=65672, *, both=False):
+        data = self.small_gap(1303)
+        mic = data["mic_capture"]
+        gap = dict(reason="audio_device_changed", silence_inserted=True,
+                   start_seconds=2, end_seconds=2 + frames / mic["sample_rate"])
+        if not both:
+            data["system_capture"] = dict(mic, received_audio=True, interruption_count=0, error_count=0)
+        mic.update(captured_frames=mic["captured_frames"] - frames, silence_frames=frames,
+                   coverage_complete=False, interruptions=[gap])
+        self.transcript["capture_quality"]["affected_sources"] = ["mic", "system"] if both else ["mic"]
+        atomic_json(self.session / "transcript.json", self.transcript)
+        atomic_json(self.session / "meta.json", data)
+        return data
+
+    def assert_warning_only(self):
+        from types import SimpleNamespace
+        import workflow
+        from quill_workflow.capture_quality import NOTICE
+        from quill_workflow.queue_status import compact_status
+        from quill_workflow.review_server import _review_entries
+        uploads, moves = self.uploads[:], self.moves[:]
+        ticket = self.finish()
+        self.assertEqual(retention.status(self.state, self.job)[0], "idle")
+        self.assertNotIn("keep_recovery", ticket)
+        self.assertNotIn("reviewed_gap", ticket)
+        self.assertIsNone(retention.next_job(self.queue, self.config))
+        self.assertEqual(self.finish(), ticket)
+        self.assertEqual(workflow.processing_meetings(self.path, self.state, self.job), [])
+        processing = compact_status(self.queue)["processing"]
+        self.assertEqual(processing["state"], "idle")
+        self.assertIsNone(processing["alert_revision"])
+        self.assertEqual(processing["retryable_jobs"], 0)
+        options = workflow.review_action_summaries(self.path, self.state)
+        server = SimpleNamespace(review_state=self.state, review_path="/test/", cloud_config=self.path)
+        row, = [r for r in _review_entries(server, options=options) if r["job"] == self.job]
+        self.assertFalse(row.get("attention"), row.get("status"))
+        detail = meeting_detail(self.state, self.job, config=self.path)
+        for key in ("notes_text", "transcript_text"):
+            self.assertEqual(detail[key].count(NOTICE), 1)
+        self.assertTrue(self.session.is_dir())
+        self.assertFalse(self.disk or self.reservations or list(self.trash_can.iterdir()))
+        self.assertEqual((self.uploads, self.moves), (uploads, moves))
+        self.assertEqual(self.tasks, self.queue.tasks(self.job))
+        self.assertEqual(self.receipts, {p.name: p.read_bytes() for p in self.result.glob("*-receipt.json")})
+        with self.assertRaises(UploadNeedsReview):
+            retention.retry(self.state, self.job, retention._revision(ticket), self.config)
+        return ticket
+
+    def test_filed_mic_device_change_plus_separate_system_gap(self):
+        self.mic_gap(both=True)
+        self.prepare()
+        ticket = self.assert_warning_only()
+        review.save(self.state, dict(ticket, binding="stale"))
+        self.assertEqual(retention.status(self.state, self.job)[0], "needs_attention")
+
+    def test_filed_mic_gap_on_personal_drive(self):
+        self.mic_gap()
+        self.prepare("general")
+        self.assert_warning_only()
+
+    def test_automatic_notice_does_not_authorize_trash_or_prevent_later_review(self):
+        self.mic_gap()
+        self.prepare()
+        ticket = self.assert_warning_only()
+        before = retention.verify_audio_cleanup(self.state, self.path, self.job)
+        self.assertFalse(before["scheduled"])
+        self.assertEqual(self.finish(), ticket)
+        self.assertTrue(self.session.is_dir())
+        retention.verify_audio_cleanup(self.state, self.path, self.job, before["revision"])
+        self.assertEqual(self.finish()["phase"], "cloud")
+        self.assert_saved()
+
+    def test_automatic_notice_and_manual_keep_are_distinct(self):
+        self.mic_gap()
+        self.prepare()
+        ticket = self.assert_warning_only()
+        version = retention.keep_recovery_copy(self.state, self.path, self.job)["revision"]
+        self.assertEqual(self.finish(), ticket)
+        retention.keep_recovery_copy(self.state, self.path, self.job, version)
+        saved = self.finish()
+        self.assertNotIn("gap_notice", saved)
+        self.assertIn("keep_recovery", saved)
+        self.assertEqual(retention.status(self.state, self.job)[0], "idle")
+        self.assertFalse(self.disk or list(self.trash_can.iterdir()))
+
+    def test_gap_notice_cannot_suppress_another_error(self):
+        self.mic_gap()
+        self.prepare()
+        ticket = self.assert_warning_only()
+        for changes in (dict(gap_notice="stale"), dict(issue="media"), dict(step="filing"),
+                        dict(phase="uploading"), dict(keep_recovery=ticket["gap_notice"])):
+            with self.subTest(changes=changes):
+                review.save(self.state, dict(ticket, **changes))
+                self.assertEqual(retention.status(self.state, self.job)[0], "needs_attention")
+
+    def test_unfiled_mic_gap_keeps_folder_choice(self):
+        from quill_workflow.queue_status import compact_status
+        self.mic_gap()
+        self.job = self.stage()
+        self.assertIsNone(self.finish())
+        self.assertEqual(compact_status(self.queue)["processing"]["state"], "waiting_for_company")
+
+    def test_small_gap_cannot_mask_a_missing_filing_receipt(self):
+        self.mic_gap()
+        self.prepare()
+        (self.result / "publish-receipt.json").unlink()
+        self.finish()
+        self.assertEqual(retention.status(self.state, self.job)[0], "needs_attention")
+        self.assertTrue(self.session.is_dir())
+        self.assertFalse(self.disk or list(self.trash_can.iterdir()))
+
+    def test_major_mic_gap_still_requires_attention(self):
+        from quill_workflow.queue_status import compact_status
+        self.mic_gap(6 * 48000)
         self.prepare()
         self.assertEqual(self.finish()["issue"], "partial")
+        self.assertEqual(compact_status(self.queue)["processing"]["state"], "needs_attention")
+        self.assertIsNotNone(retention.keep_recovery_copy(self.state, self.path, self.job)["revision"])
         self.assertTrue(self.session.is_dir())
-        self.assertFalse(list(self.trash_can.iterdir()))
+        self.assertFalse(self.disk or list(self.trash_can.iterdir()))
+
+    def test_system_gap_above_trash_limit_keeps_local_without_alert(self):
+        self.small_gap(2401)
+        self.prepare()
+        self.assert_warning_only()
 
     def padded_gaps(self, lengths=(1250, 1550, 1650, 1450, 1600)):
         data = self.small_gap()
@@ -817,9 +956,7 @@ class CloudTests(unittest.TestCase):
     def test_multiple_gaps_over_budget_keep_local_without_upload(self):
         self.padded_gaps((2000,) * 5 + (2001,))
         self.prepare()
-        self.assertEqual(self.finish()["issue"], "partial")
-        self.assertTrue(self.session.is_dir())
-        self.assertFalse(self.reservations or list(self.trash_can.iterdir()))
+        self.assert_warning_only()
 
     def test_every_interruption_needs_complete_matching_evidence(self):
         from quill_workflow.capture_quality import brief_system_gap

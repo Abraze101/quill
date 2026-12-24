@@ -11,7 +11,8 @@ from pathlib import Path
 import sqlite3
 
 from . import cloud_review as review, cloud_trash, drive_cleanup, drive_issues
-from .capture_quality import brief_system_gap, notice, unavailable_track
+from .capture_quality import (brief_system_gap, notice, unavailable_track, unreported_interruptions,
+                              warning_only_gap)
 from .cloud_drive import PrivateDrive, digest, require
 from .codex_drive_transport import DriveOperationError, DriveTimeoutError
 from .drive_destinations import OTHER, live
@@ -26,7 +27,7 @@ from .routing import RoutingReviews, route_reader_emails
 from .speaker_notes import _lock_path, read_status
 
 MOVING = {"moving", "dispatching"}
-KEEP_LOCAL = {"partial", "transcription"}
+KEEP_LOCAL = {"capture", "partial", "transcription"}
 LABELS = {"local": "Local check", "filing": "Drive check", "private": "Private review data",
           "trash": "Mac Trash", "paused": "Cloud cleanup paused"}
 
@@ -50,11 +51,13 @@ def status(state, job):
         if (ticket and ticket.get("issue") == "transcription" and ticket["phase"] == "checking"
                 and ticket.get("step") == "local" and review.binding(state, job)[0] == ticket["binding"]):
             return "idle", "Filed with a partial transcript · Mac copy kept for recovery", None
-        if _incomplete(ticket) and "keep_recovery" in ticket:
-            original = {k: v for k, v in ticket.items() if k != "keep_recovery"}
-            if (ticket["keep_recovery"] == _revision(original)
-                    and review.binding(state, job)[0] == ticket["binding"]):
-                return "idle", "Filed in Drive · Mac copy kept because audio may be incomplete", None
+        if _incomplete(ticket) and "reviewed_gap" not in ticket:
+            markers = {"keep_recovery", "gap_notice"}.intersection(ticket)
+            if len(markers) == 1:
+                marker = markers.pop()
+                original = {k: v for k, v in ticket.items() if k != marker}
+                if ticket[marker] == _revision(original) and review.binding(state, job)[0] == ticket["binding"]:
+                    return "idle", "Filed in Drive · Mac copy kept because audio may be incomplete", None
     except Exception:
         return "needs_attention", "Mac cleanup record unavailable. Check the meeting and Drive.", None
     if not ticket:
@@ -193,10 +196,16 @@ def _snapshot(state, job, approval, config, route, source, *, reviewed_gap=False
         content = json.loads(transcript)
         warning = notice(content)
         missing = unavailable_track(content)
+        metadata = json.loads(parts.get("recordings/meta.json", b"{}"))
+        if not missing and unreported_interruptions(content, metadata):
+            raise drive_issues.tag(UploadNeedsReview("Missing capture warning"), "capture")
+        keep_local = False
         if reviewed_gap:
             require(warning and not missing, "This recording needs a different review.")
-        elif warning and not missing and not brief_system_gap(content, json.loads(parts.get("recordings/meta.json", b"{}"))):
-            raise drive_issues.tag(UploadNeedsReview("The recording may be incomplete"), "partial")
+        elif warning and not missing and not brief_system_gap(content, metadata):
+            if not warning_only_gap(content, metadata):
+                raise drive_issues.tag(UploadNeedsReview("The recording may be incomplete"), "partial")
+            keep_local = True
         require(parts["results/notes/source-transcript.json"] == transcript)
         require(_route(state, job, tasks, transcript) == route)
         detail = _entry(sources, rows[0], tasks, include_notes=True)
@@ -214,7 +223,9 @@ def _snapshot(state, job, approval, config, route, source, *, reviewed_gap=False
     stages = drive_cleanup.filed_journals(state, job, tasks, route, folder, view, ("archive", "publish"))
     if missing:
         raise drive_issues.tag(UploadNeedsReview("A track could not be transcribed"), "transcription")
-    return parts, detail, tasks, view, stages
+    if keep_local:
+        require(warning in detail["notes_text"] and warning in detail["transcript_text"])
+    return parts, detail, tasks, view, stages, keep_local
 
 
 def keep_recovery_copy(state, config_path, job, revision=None):
@@ -251,6 +262,8 @@ def _review_gap(state, config_path, job, revision, *, verify_for_trash):
             _verify_files(owner.queue, job, source)
             require(_original(owner, job, config) == (source, approval) and review.record(state, job) == ticket
                     and review.binding(state, job)[0] == fingerprint and load_config(config_path) == config)
+            # An explicit decision replaces any automatic notice for this revision.
+            ticket.pop("gap_notice", None)
             if verify_for_trash:
                 if revision is not None:
                     review.save(state, dict(ticket, issue=None, reviewed_gap=expected))
@@ -258,7 +271,7 @@ def _review_gap(state, config_path, job, revision, *, verify_for_trash):
             if revision is not None:
                 # Preserve the quality finding and the hard stop on every cleanup
                 # entry point, including normal retry and restart recovery.
-                review.save(state, dict(ticket, keep_recovery=expected))
+                review.save(state, dict(ticket, keep_recovery=_revision(ticket)))
             return {"revision": expected, "kept": revision is not None}
 
 
@@ -291,8 +304,8 @@ def _finish(owner, job, ticket, config, source, approval):
             require((review.record(state, job) or {}).get("reviewed_gap") == decision,
                     "The audio review changed. Keep the original on this Mac.")
 
-    parts, detail, tasks, view, stages = _snapshot(state, job, approval, config, route, source,
-                                                 reviewed_gap=decision is not None)
+    parts, detail, tasks, view, stages, keep_local = _snapshot(
+        state, job, approval, config, route, source, reviewed_gap=decision is not None)
     metadata = json.loads(parts["recordings/meta.json"])
     manifest = json.loads(parts["recordings/manifest.json"])
     media = {item["name"] for item in stages["archive"][0]["identity"]["files"]}
@@ -304,6 +317,14 @@ def _finish(owner, job, ticket, config, source, approval):
     require(read_json(source / "meta.json", 100_000) == metadata)
     require(inventory(state / "recordings" / job, "archive", NATIVE_TEMPLATE_FORMAT, allow_large_media=True)
             == stages["archive"][0]["identity"]["files"])
+    if keep_local:
+        # This is a completed filing with a protected local copy, never an
+        # approval to clear audio. Keep the original stop on retries/restarts.
+        guard()
+        held = dict(ticket, issue="partial")
+        require(_incomplete(held) and _original(owner, job, config) == (source, approval))
+        review.save(state, dict(held, gap_notice=_revision(held)))
+        return
     raw = review.pack(job, parts)
     require(review.unpack(job, raw) == parts)
     if decision is not None:
@@ -338,9 +359,9 @@ def _finish(owner, job, ticket, config, source, approval):
     require(_route(state, job, tasks, parts["results/notes/source-transcript.json"]) == route)
     # Re-read all bounded text after verification so a change during the
     # original snapshot (including a private name edit) cannot be lost.
-    fresh, _, _, _, journals = _snapshot(state, job, approval, config, route, source,
-                                         reviewed_gap=decision is not None)
-    require(fresh == parts and journals == stages, "The meeting changed during verification")
+    fresh, _, _, _, journals, keep_local = _snapshot(
+        state, job, approval, config, route, source, reviewed_gap=decision is not None)
+    require(not keep_local and fresh == parts and journals == stages, "The meeting changed during verification")
     safety_lock = source / ".recording-safety.lock"
     with (_lock(safety_lock) if os.path.lexists(safety_lock) else nullcontext()):
         require(cloud_trash.inventory(state, source, job, media, manifest) == trees)

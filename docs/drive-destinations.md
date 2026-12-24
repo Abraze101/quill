@@ -236,13 +236,19 @@ Trash move, check the Recording tab and Mac Trash. The recovery folder contains
 emptying Trash. Moving files out of Trash does not reset the queue or refile
 the meeting. A Personal filing can still have a separate work copy in Processing.
 
-Quill can continue to Drive verification when each system audio gap lasts
-at most 50 milliseconds and the gaps total at most 250 milliseconds per
-recording. The recorder must account for every gap with matching silence
-and continuous microphone coverage. The warning stays in the notes and
-transcript. Missing evidence, capture errors and longer interruptions
-keep the local copy. Quill still verifies the files and access before
-moving anything to Mac Trash.
+**Audio gaps after filing.** The warning stays in the notes and transcript.
+Once all six steps succeed and the filing receipts match, a measured gap
+can stay out of Needs Attention. Each gap must last at most five seconds.
+Together the gaps on both tracks must fit within ten seconds and 5% of the
+shorter track. Quill checks that the recorder filled each gap with the
+reported amount of silence. Larger gaps, missing evidence, capture errors
+and filing problems still need review.
+
+Quill keeps the local copy unless the stricter cleanup rule applies. Only
+system audio gaps of up to 50 milliseconds each and 250 milliseconds total
+can proceed to automatic cleanup, with uninterrupted microphone coverage.
+Quill still verifies the files and access before moving anything to Mac
+Trash. Previously reviewed recordings keep their original decisions.
 
 If an audio interruption is the only remaining hold after filing, review the
 recording and run `workflow.py keep-recovery-copy JOB` to check the original,
